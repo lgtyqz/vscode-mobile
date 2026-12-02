@@ -1,0 +1,75 @@
+import { URI } from '../../../base/common/uri.js';
+import { create, commands } from '../../../workbench/workbench.web.main.internal.js';
+import { iphone } from '../../../workbench/browser/mobileWorkspace.js';
+
+const path = new URL(location.href).searchParams.get('project');
+const folder = path ? { folderUri: URI.from({ scheme: 'iphone', path: '/' + path }) } : undefined;
+const options = [
+	{ id: 'mobile.projects', label: 'Mobile Workspace: Open Project', action: 'projects' },
+	{ id: 'mobile.terminal', label: 'Mobile Workspace: Terminal', action: 'terminal' },
+	{ id: 'mobile.git', label: 'Mobile Workspace: Source Control', action: 'sourceControl' },
+	{ id: 'mobile.codex', label: 'Mobile Workspace: Codex', action: 'codex' }
+];
+create(document.body, {
+	workspaceProvider: {
+		workspace: folder,
+		trusted: true,
+		open: async () => { await iphone('projects'); return false; }
+	},
+	configurationDefaults: {
+		'workbench.startupEditor': 'none',
+		'workbench.colorTheme': 'Default Dark Modern',
+		'workbench.welcomePage.walkthroughs.openOnInstall': false,
+		'workbench.activityBar.location': 'hidden',
+		'workbench.editor.enablePreview': false,
+		'workbench.tips.enabled': false,
+		'window.menuBarVisibility': 'hidden',
+		'window.commandCenter': false,
+		'window.titleBarStyle': 'custom',
+		'editor.minimap.enabled': false,
+		'editor.fontSize': 14,
+		'editor.wordWrap': 'on',
+		'editor.glyphMargin': false,
+		'editor.links': false,
+		'editor.detectIndentation': true,
+		'extensions.autoUpdate': false,
+		'extensions.autoCheckUpdates': false,
+		'telemetry.telemetryLevel': 'off',
+		'security.workspace.trust.enabled': false
+	},
+	commands: options.map(option => ({
+		id: option.id, label: option.label, handler: () => iphone(option.action)
+	}))
+});
+
+const root = globalThis as typeof globalThis & { mobileCommand?: (action: string, path?: string) => Promise<unknown> };
+let drawer: string | undefined;
+const closeDrawer = () => {
+	drawer = undefined;
+	document.querySelector('.monaco-workbench .part.sidebar')?.classList.remove('mobile-sidebar-open');
+	return commands.executeCommand('workbench.action.closeSidebar');
+};
+root.mobileCommand = (action, filePath) => {
+	if (action === 'open' && filePath) {
+		return commands.executeCommand('vscode.open', URI.from({ scheme: 'iphone', path: filePath }));
+	}
+	if (action === 'explorer' || action === 'search') {
+		if (drawer === action && document.querySelector('.monaco-workbench .part.sidebar.mobile-sidebar-open')) {
+			return closeDrawer();
+		}
+		return commands.executeCommand('workbench.view.' + action).then(result => {
+			drawer = action;
+			document.querySelector('.monaco-workbench .part.sidebar')?.classList.add('mobile-sidebar-open');
+			return result;
+		});
+	}
+	return commands.executeCommand(action);
+};
+document.addEventListener('pointerdown', event => {
+	if (innerWidth > 620 || !(event.target instanceof Element)) { return; }
+	if (drawer && event.target.closest('.part.editor')) { void closeDrawer(); }
+});
+globalThis.addEventListener('iphone-editor-changed', () => {
+	if (drawer && innerWidth <= 620) { void closeDrawer(); }
+});
+void commands.executeCommand('workbench.action.closeSidebar').finally(() => iphone('ready'));

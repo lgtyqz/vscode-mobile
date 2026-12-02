@@ -1,0 +1,190 @@
+import Foundation
+import XCTest
+@testable import MobileWorkspace
+
+@MainActor
+private final class MockResponses: ResponsesClient {
+    var requests: [[String: Any]] = []
+    var outputs: [[[String: Any]]] = []
+    var error: Error?
+
+    func stream(_ requestBody: [String: Any], key: String, onText: (String) -> Void) async throws -> [String: Any] {
+        requests.append(requestBody)
+        if let error { throw error }
+        guard !outputs.isEmpty else { throw WorkspaceError("Missing test response.") }
+        let output = outputs.removeFirst()
+        if output.isEmpty { onText("Finished.") }
+        return [
+            "id": "response-\(requests.count)", "status": "completed", "output": output,
+            "usage": ["input_tokens": 100, "output_tokens": 25,
+                      "input_tokens_details": ["cached_tokens": 20],
+                      "output_tokens_details": ["reasoning_tokens": 3]]
+        ]
+    }
+}
+
+@MainActor
+final class CodexTests: XCTestCase {
+    func testOAuthCallbackMustMatchStateAndRegistration() throws {
+        let redirect = URL(string: "http://127.0.0.1:38857/auth/callback")!
+        let host = "urn:uuid:00000000-0000-4000-8000-000000000000"
+        let attempt = try ChatGPTSignInAttempt(redirect: redirect, hostID: host, previous: nil)
+        let signIn = try XCTUnwrap(URLComponents(url: attempt.authorizationURL, resolvingAgainstBaseURL: false))
+        let parameters = Dictionary(uniqueKeysWithValues: (signIn.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        let state = try XCTUnwrap(parameters["state"])
+        XCTAssertEqual(parameters["redirect_uri"], redirect.absoluteString)
+        XCTAssertEqual(parameters["client_id"], "dynamic_agent_client")
+        XCTAssertEqual(parameters["code_challenge_method"], "S256")
+        XCTAssertEqual(parameters["code_challenge"]?.count, 43)
+        XCTAssertTrue(parameters["scope"]?.contains("chatgpt.tokens.use.direct") == true)
+
+        func callback(_ query: String) -> URL { URL(string: redirect.absoluteString + "?" + query)! }
+        XCTAssertNil(attempt.callback(callback("state=bad&code=code&client_id=oaiapp_test")))
+        XCTAssertNil(attempt.callback(callback("state=\(state)&state=\(state)&code=code&client_id=oaiapp_test")))
+        let accepted = try XCTUnwrap(attempt.callback(callback("state=\(state)&code=code&client_id=oaiapp_test"))).get()
+        XCTAssertEqual(accepted.clientID, "oaiapp_test")
+        XCTAssertThrowsError(try XCTUnwrap(attempt.callback(callback("state=\(state)&code=code"))).get())
+
+        let existing = ChatGPTProfile(clientID: "oaiapp_saved", subject: "user", email: nil, tokens: nil)
+        let returning = try ChatGPTSignInAttempt(redirect: redirect, hostID: host, previous: existing)
+        let roundTrip = URLComponents(url: returning.authorizationURL, resolvingAgainstBaseURL: false)
+        let returningState = try XCTUnwrap(roundTrip?.queryItems?.first { $0.name == "state" }?.value)
+        XCTAssertThrowsError(try XCTUnwrap(returning.callback(callback("state=\(returningState)&code=code&client_id=other"))).get())
+        XCTAssertEqual(try XCTUnwrap(returning.callback(callback("state=\(returningState)&code=code"))).get().clientID, "oaiapp_saved")
+    }
+
+    func testChatGPTIdentityRequiresSignatureAndExpectedClaims() throws {
+        // Synthetic OpenAI-shaped claims signed with a disposable RSA test key.
+        let keys: [[String: Any]] = [[
+            "kid": "fixture", "kty": "RSA", "alg": "RS256", "use": "sig",
+            "n": "sJNxEm9BX8Rn1yJztixVdXibdvqG0RwxyVNob8AfCix4DczAnUyaiS71R9H7iUUtysmux9mZhQMyIsmAhTgnItUp8SR5C36vPysKPCdVRHUHXGLG_DvbYmycQ8I7Kyl1QbepVm7k4J0gLJuqPgdOLqd12kRmSw5-uR0TRYUpIlQ3uI80Ik4t7mS_eydJuKSuGtk7eAbj0E5qhsJyH78VTdg4RJ3Th8bA2ovlq89A4k0jlqqWSjq2emK0e0rqxv7JFbWEUgo2viPNRkZfc_k1nUuaIujJyeo3svKEZkiBHKmoyPwDTp8EQuE3mrsnQaQXd-K8vp4GAIATJhUVGudthw",
+            "e": "AQAB"
+        ]]
+        let now = Date(timeIntervalSince1970: 100)
+        let header = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImZpeHR1cmUifQ"
+        let signature = "AQiY4IH0pIiOcKgpGbGO9hI-r49IyNT7PU3ILGdl_5SRZ_CbgsNqISJAKnEfc9-r6uC3U2Ss8zDwDm5V12Gwgtf2Wa03AyKTSEimy8jMtg96WKBypLaWxS3bCOGsX47MpTN27LJW7w7k1pgJbhgO738CsUJLhu6ohf6aP71hp1Cqi7YoSxFGY6-HeTxeCSrRfuSEHW8LrdFluNY2TGTVycZl6J7Tyhxy-6zlgYozvmEV393tmAWL8kHTk_ws9f4iIqSS3DpjzvMnxQg9khztQcWd0oqVHzygodmzEAMbbofRycSafdbuGc-MlNGZ5OUNN6PCtcBuFgQoHZTepG-qiQ"
+        let token = header + ".eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsImF1ZCI6ImNsaWVudCIsInN1YiI6InN1YmplY3QiLCJlbWFpbCI6InVzZXJAZXhhbXBsZS50ZXN0Iiwibm9uY2UiOiJub25jZSIsImV4cCI6MjAwfQ." + signature
+        XCTAssertEqual(try ChatGPTAccounts.validateIdentity(token, keys: keys, clientID: "client", nonce: "nonce", now: now).subject,
+                       "subject")
+        XCTAssertThrowsError(try ChatGPTAccounts.validateIdentity(token, keys: keys, clientID: "other", nonce: "nonce", now: now))
+        XCTAssertThrowsError(try ChatGPTAccounts.validateIdentity(token, keys: keys, clientID: "client", nonce: "other", now: now))
+        XCTAssertThrowsError(try ChatGPTAccounts.validateIdentity(token, keys: keys, clientID: "client", nonce: "nonce",
+                                                                  now: Date(timeIntervalSince1970: 300)))
+        let tampered = header + ".eyJzdWIiOiJ0YW1wZXJlZCJ9." + signature
+        XCTAssertThrowsError(try ChatGPTAccounts.validateIdentity(tampered, keys: keys, clientID: "client", nonce: "nonce", now: now))
+    }
+
+    func testChatGPTRequestsKeepBillingAndStreamingSeparate() throws {
+        let plan = CodexSession.responsesBody(model: "plan-model", input: [], tools: [], authentication: .chatGPT)
+        XCTAssertEqual(plan["model"] as? String, "plan-model")
+        XCTAssertEqual(plan["store"] as? Bool, false)
+        XCTAssertEqual(plan["stream"] as? Bool, true)
+        XCTAssertNil(plan["max_output_tokens"])
+        XCTAssertNil(plan["service_tier"])
+        let api = CodexSession.responsesBody(model: "api-model", input: [], tools: [], authentication: .apiKey)
+        XCTAssertEqual(api["max_output_tokens"] as? Int, 12_000)
+        XCTAssertEqual(api["service_tier"] as? String, "default")
+
+        var decoder = EventStreamDecoder()
+        let text = ": comment\r\nevent: first\r\ndata: a\r\ndata: b\r\n\r\ndata: c\n\n"
+        let events = try text.utf8.compactMap { try decoder.receive($0) }
+        XCTAssertEqual(events.map(\.name), ["first", "message"])
+        XCTAssertEqual(events.map { String(decoding: $0.data, as: UTF8.self) }, ["a\nb", "c"])
+    }
+
+    func testToolsApprovalModelAndUsage() async throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let defaultsID = "codex-test-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsID))
+        defer { defaults.removePersistentDomain(forName: defaultsID) }
+        let workspace = Workspace(projects: temp)
+        try await workspace.create("Demo")
+        try await workspace.select("Demo")
+        try await workspace.write("hello.txt", bytes: Data("hello".utf8), create: true, overwrite: false, expected: nil)
+        let client = MockResponses()
+        client.outputs = [
+            [["type": "function_call", "call_id": "read", "name": "functions.read_file", "arguments": "{\"path\":\"hello.txt\"}"]],
+            [["type": "function_call", "call_id": "edit", "name": "propose_edit",
+              "arguments": "{\"path\":\"hello.txt\",\"old_text\":\"hello\",\"new_text\":\"world\"}"]],
+            [["type": "function_call", "call_id": "terminal", "name": "run_terminal", "arguments": "{\"command\":\"touch denied.txt\"}"]],
+            [["type": "web_search_call", "id": "search", "status": "completed"],
+             ["type": "mcp_approval_request", "id": "approve", "server_label": "docs", "name": "find", "arguments": "{}"]],
+            [["type": "mcp_call", "name": "find", "output": "Documentation"],
+             ["type": "function_call", "call_id": "list", "name": "list_files", "arguments": "{}"]],
+            []
+        ]
+        let session = CodexSession(workspace: workspace, client: client, defaults: defaults, keyProvider: { "test" })
+        session.model = .luna
+        session.webSearch = true
+        session.effort = .extraHigh
+        XCTAssertTrue(session.workspaceAccess)
+        try session.addServer(label: "docs", url: "https://example.test/mcp", token: "")
+        session.setServer(try XCTUnwrap(session.servers.first?.id), enabled: true)
+        session.send("Use tools")
+        await waitUntil { session.approval != nil }
+        XCTAssertTrue(session.approval?.detail.contains("+ world") == true)
+        session.decide(true)
+        await waitUntil { session.approval != nil }
+        XCTAssertEqual(session.approval?.title, "Run in the project terminal")
+        session.decide(false)
+        await waitUntil { session.approval != nil }
+        XCTAssertEqual(session.approval?.title, "docs · find")
+        session.decide(true)
+        await waitUntil { !session.busy }
+        XCTAssertEqual(client.requests.count, 6)
+        XCTAssertTrue(client.requests.allSatisfy { $0["model"] as? String == "gpt-6-luna" })
+        XCTAssertTrue(client.requests.allSatisfy { ($0["reasoning"] as? [String: String])?["effort"] == "xhigh" })
+        XCTAssertEqual(session.usage.input, 600)
+        XCTAssertEqual(session.usage.cached, 120)
+        XCTAssertEqual(session.usage.output, 150)
+        XCTAssertEqual(session.usage.reasoning, 18)
+        XCTAssertEqual(session.usage.searches, 1)
+        XCTAssertEqual(session.usage, session.total)
+        let files = try await workspace.listFiles()
+        XCTAssertEqual(files, ["hello.txt"])
+        let result = try await workspace.read("hello.txt")
+        XCTAssertEqual(String(decoding: result, as: UTF8.self), "world")
+        let lastInput = client.requests.last?["input"] as? [[String: Any]] ?? []
+        XCTAssertTrue(lastInput.contains { $0["call_id"] as? String == "list" && $0["output"] as? String == "hello.txt" })
+        XCTAssertTrue(lastInput.contains { $0["call_id"] as? String == "read" && $0["output"] as? String == "hello" })
+        XCTAssertTrue(lastInput.contains { $0["type"] as? String == "mcp_approval_response" && $0["approve"] as? Bool == true })
+        XCTAssertTrue(lastInput.contains { $0["call_id"] as? String == "terminal" && $0["output"] as? String == "User denied the command." })
+    }
+
+    func testCancelledApprovalAndErrorUsage() async throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let defaultsID = "codex-test-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsID))
+        defer { defaults.removePersistentDomain(forName: defaultsID) }
+        let workspace = Workspace(projects: temp)
+        try await workspace.create("Demo")
+        try await workspace.select("Demo")
+        let client = MockResponses()
+        client.outputs = [
+            [["type": "function_call", "call_id": "terminal", "name": "run_terminal", "arguments": "{\"command\":\"touch cancelled.txt\"}"]]
+        ]
+        let session = CodexSession(workspace: workspace, client: client, defaults: defaults, keyProvider: { "test" })
+        session.send("Tool")
+        await waitUntil { session.approval != nil }
+        session.stop()
+        await waitUntil { !session.busy }
+        let files = try await workspace.listFiles()
+        XCTAssertEqual(files, [])
+        XCTAssertEqual(client.requests.count, 1)
+        client.error = WorkspaceError("Invalid API key")
+        session.send("Retry")
+        await waitUntil { !session.busy }
+        XCTAssertTrue(session.usage.partial)
+        XCTAssertEqual(session.entries.last?.text, "Invalid API key")
+    }
+
+    private func waitUntil(_ predicate: () -> Bool) async {
+        for _ in 0..<250 {
+            if predicate() { return }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTFail("Timed out waiting for Codex")
+    }
+}
