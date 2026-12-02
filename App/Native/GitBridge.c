@@ -377,8 +377,15 @@ static int run(const char *root, int argc, const char *const *argv,
         if (argc > offset && !strcmp(argv[offset], "--")) offset++;
         if (argc <= offset + 1) rc = diff(repo, staged, argc > offset ? argv[offset] : NULL, out);
     } else if (!strcmp(cmd, "add") && argc > 1) {
-        int offset = !strcmp(argv[1], "--") ? 2 : 1;
-        if (argc > offset) rc = add(repo, argc - offset, argv + offset);
+        int all = !strcmp(argv[1], "-A") || !strcmp(argv[1], "--all");
+        int offset = all ? 2 : 1;
+        if (argc > offset && !strcmp(argv[offset], "--")) offset++;
+        if (argc > offset) {
+            rc = add(repo, argc - offset, argv + offset);
+        } else if (all) {
+            const char *root_path[] = { "." };
+            rc = add(repo, 1, root_path);
+        }
     } else if (!strcmp(cmd, "commit") && argc == 3 && !strcmp(argv[1], "-m") && argv[2][0]) {
         rc = commit(repo, argv[2], out);
     } else if (!strcmp(cmd, "log") && (argc == 1 || (argc == 2 && !strcmp(argv[1], "--oneline")))) {
@@ -394,6 +401,11 @@ static int run(const char *root, int argc, const char *const *argv,
         git_remote *remote = NULL;
         rc = git_remote_create(&remote, repo, "origin", argv[3]);
         git_remote_free(remote);
+    } else if (!strcmp(cmd, "remote") && argc >= 4 && !strcmp(argv[1], "set-url")) {
+        if (argc == 4 && !strcmp(argv[2], "origin") && !strncmp(argv[3], "https://", 8))
+            rc = git_remote_set_url(repo, "origin", argv[3]);
+        if (argc == 5 && !strcmp(argv[2], "--push") && !strcmp(argv[3], "origin") && !strncmp(argv[4], "https://", 8))
+            rc = git_remote_set_pushurl(repo, "origin", argv[4]);
     } else if (!strcmp(cmd, "remote") && ((argc == 2 && !strcmp(argv[1], "-v")) ||
                (argc == 4 && !strcmp(argv[1], "get-url") && !strcmp(argv[2], "--push") && !strcmp(argv[3], "origin")))) {
         git_remote *remote = NULL;

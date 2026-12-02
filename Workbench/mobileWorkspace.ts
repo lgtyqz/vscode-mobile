@@ -6,6 +6,8 @@ import { FileChangeType, FileSystemProviderCapabilities, FileSystemProviderError
 import { CancellationToken } from '../../base/common/cancellation.js';
 import { ISearchService, SearchProviderType, ISearchResultProvider, IFileQuery, ITextQuery, ISearchComplete, ISearchProgressItem, TextSearchMatch } from '../services/search/common/search.js';
 import { IInstantiationService } from '../../platform/instantiation/common/instantiation.js';
+import { INotificationService } from '../../platform/notification/common/notification.js';
+import { installMobileEditing } from './mobileEditing.js';
 import { IEditorService } from '../services/editor/common/editorService.js';
 
 interface NativeReply<T> {
@@ -129,9 +131,14 @@ export function registerIPhoneSearch(instantiationService: IInstantiationService
 		const service = accessor.get(ISearchService);
 		const editor = accessor.get(IEditorService);
 		const provider = new IPhoneSearch();
+		const notifications = accessor.get(INotificationService);
 		return [
 			service.registerSearchResultProvider('iphone', SearchProviderType.file, provider),
 			service.registerSearchResultProvider('iphone', SearchProviderType.text, provider),
+			installMobileEditing(editor,
+				() => iphone<string>('readEditorClipboard'),
+				async text => { await iphone('writeEditorClipboard', { text }); },
+				error => notifications.error(error instanceof Error ? error : String(error))),
 			editor.onDidActiveEditorChange(() => globalThis.dispatchEvent(new CustomEvent('iphone-editor-changed')))
 		];
 	});

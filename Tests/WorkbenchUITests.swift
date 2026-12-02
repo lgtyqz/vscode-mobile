@@ -19,15 +19,30 @@ final class WorkbenchUITests: XCTestCase {
         XCTAssertTrue(NSPredicate(format: "exists == false").evaluate(with: app.staticTexts["Loading editor"]) ||
                       app.staticTexts["Loading editor"].waitForNonExistence(timeout: 30))
         terminal.tap()
-        let command = app.textFields["terminal-command"]
-        XCTAssertTrue(command.waitForExistence(timeout: 10))
+        let command = app.webViews.firstMatch.descendants(matching: .any)
+            .matching(identifier: "Terminal input").firstMatch
+        XCTAssertTrue(command.waitForExistence(timeout: 30))
         command.tap()
         command.typeText("touch note.txt\n")
-        XCTAssertTrue(app.staticTexts["$ touch note.txt"].waitForExistence(timeout: 10))
-        app.buttons["Done"].tap()
+        terminal.tap()
         app.buttons["Files"].tap()
-        XCTAssertTrue(app.webViews.staticTexts["note.txt"].firstMatch.waitForExistence(timeout: 10) ||
-                      app.webViews.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "note.txt"))
-                          .firstMatch.waitForExistence(timeout: 3))
+        let file = app.webViews.descendants(matching: .any)
+            .matching(NSPredicate(format: "label CONTAINS %@", "note.txt")).firstMatch
+        XCTAssertTrue(file.waitForExistence(timeout: 10))
+        file.tap()
+        let editor = app.webViews.firstMatch
+        editor.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.3)).tap()
+        app.typeText("First line\nSecond line")
+        app.buttons["Save File"].tap()
+
+        terminal.tap()
+        XCTAssertTrue(command.waitForExistence(timeout: 10))
+        command.tap()
+        command.typeText("grep -q 'Second line' note.txt && touch verified.txt\n")
+        terminal.tap()
+        app.buttons["Files"].tap()
+        let verified = app.webViews.descendants(matching: .any)
+            .matching(NSPredicate(format: "label CONTAINS %@", "verified.txt")).firstMatch
+        XCTAssertTrue(verified.waitForExistence(timeout: 10))
     }
 }

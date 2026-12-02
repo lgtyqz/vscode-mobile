@@ -101,13 +101,13 @@ struct MCPConnection: Codable, Identifiable, Equatable {
     }
 }
 
-struct CodexEntry: Identifiable {
-    let id = UUID()
+struct CodexEntry: Codable, Equatable, Identifiable {
+    var id = UUID()
     var kind: Kind
     var text: String
     var sources: [URL] = []
 
-    enum Kind: String {
+    enum Kind: String, Codable {
         case you = "You"
         case assistant = "Codex"
         case tool = "Tool"
@@ -116,9 +116,12 @@ struct CodexEntry: Identifiable {
 }
 
 struct CodexApproval: Identifiable {
+    enum Kind { case standard, terminal }
+
     let id = UUID()
     let title: String
     let detail: String
+    let kind: Kind
 }
 
 private struct ResponsesRejection: LocalizedError {
@@ -207,8 +210,13 @@ final class CodexSession: ObservableObject {
     @Published var effort: ReasoningEffort {
         didSet { defaults.set(effort.rawValue, forKey: "codex.reasoningEffort") }
     }
-    @Published var attachments: Set<String> = []
-    @Published var entries: [CodexEntry] = []
+    @Published private(set) var attachments: Set<String> = []
+    @Published private(set) var entries: [CodexEntry] = []
+    @Published private(set) var conversations: [CodexConversation] = []
+    @Published private(set) var conversationID: UUID?
+    @Published private(set) var contextNotes = ""
+    @Published private(set) var loadingConversations = false
+    @Published private(set) var conversationError: String?
     @Published var usage = CodexUsage()
     @Published var total: CodexUsage
     @Published var busy = false
@@ -234,6 +242,12 @@ final class CodexSession: ObservableObject {
     private let client: any ResponsesClient
     private let defaults: UserDefaults
     private let keyProvider: () -> String?
+    private let runTerminal: (String, URL) async throws -> CommandResult
+    private let conversationStore: CodexConversationStore?
+    private var conversationProject: String?
+    private var conversationScope: String?
+    private var conversationLoadID: UUID?
+    private var conversationWrite: Task<Void, Never>?
     private var context: [[String: Any]] = []
     private var task: Task<Void, Never>?
     private var decision: CheckedContinuation<Bool, Never>?
@@ -245,7 +259,7 @@ final class CodexSession: ObservableObject {
     var canUseChatGPTPlan: Bool { chatGPTAccount?.hasPlanPermission == true && !needsChatGPTSignIn }
 
     var canSend: Bool {
-        guard !authenticating else { return false }
+        guard !authenticating, !loadingConversations else { return false }
         switch authentication {
         case .apiKey: return hasKey
         case .chatGPT:
@@ -254,11 +268,17 @@ final class CodexSession: ObservableObject {
     }
 
     init(workspace: Workspace, client: (any ResponsesClient)? = nil, defaults: UserDefaults = .standard,
-         keyProvider: @escaping () -> String? = { Secrets.read("openai.project") }) {
+         conversationStore: CodexConversationStore? = nil,
+         keyProvider: @escaping () -> String? = { Secrets.read("openai.project") },
+         runTerminal: @escaping (String, URL) async throws -> CommandResult = {
+             try await LinuxTerminal.shared.run($0, in: $1)
+         }) {
         self.workspace = workspace
         self.client = client ?? OpenAIResponses()
         self.defaults = defaults
+        self.conversationStore = conversationStore
         self.keyProvider = keyProvider
+        self.runTerminal = runTerminal
         workspaceAccess = defaults.object(forKey: "codex.workspaceAccess") as? Bool ?? true
         effort = defaults.string(forKey: "codex.reasoningEffort").flatMap(ReasoningEffort.init(rawValue:)) ?? .medium
         model = defaults.string(forKey: "codex.model").flatMap(CodingModel.init(rawValue:)) ?? .sol
@@ -282,20 +302,20 @@ final class CodexSession: ObservableObject {
     }
 
     func setKey(_ key: String) throws {
-        if authentication == .apiKey { reset() }
         let value = key.trimmingCharacters(in: .whitespacesAndNewlines)
         try Secrets.save(value, key: "openai.project")
         hasKey = !value.isEmpty
         modelAccessError = nil
+        if authentication == .apiKey { reloadConversations() }
     }
 
     func useAuthentication(_ method: CodexAuthentication) {
         guard method != authentication else { return }
-        reset()
         modelAccessError = nil
         authentication = method
         defaults.set(method.rawValue, forKey: "codex.authentication")
         total = Self.load(CodexUsage.self, method.usageKey, defaults) ?? CodexUsage()
+        reloadConversations()
     }
 
     func beginChatGPTSignIn(redirect: URL) throws -> ChatGPTSignInAttempt {
@@ -327,8 +347,8 @@ final class CodexSession: ObservableObject {
             chatGPTAccount = account
             needsChatGPTSignIn = false
             chatGPTModels = []
-            reset()
-            useAuthentication(.chatGPT)
+            if authentication == .chatGPT { reloadConversations() }
+            else { useAuthentication(.chatGPT) }
             if account.hasPlanPermission {
                 let welcomed = "codex.chatgpt.welcomed." + account.clientID
                 if !defaults.bool(forKey: welcomed) {
@@ -364,7 +384,7 @@ final class CodexSession: ObservableObject {
         chatGPTModels = []
         chatGPTModel = ""
         needsChatGPTSignIn = false
-        if authentication == .chatGPT { reset() }
+        if authentication == .chatGPT { reloadConversations() }
     }
 
     func loadChatGPTModels() async {
@@ -452,6 +472,147 @@ final class CodexSession: ObservableObject {
         try await workspace.listFiles(limit: 1000).filter(Self.suitablePath)
     }
 
+    var conversationTitle: String {
+        conversations.first(where: { $0.id == conversationID })?.displayTitle ?? "New chat"
+    }
+
+    func selectProject(_ project: String) {
+        guard project != conversationProject else { return }
+        conversationProject = project
+        reloadConversations()
+    }
+
+    func newConversation() {
+        guard !busy, !loadingConversations else { return }
+        snapshotConversation()
+        openConversation(CodexConversation())
+        saveConversations()
+    }
+
+    func selectConversation(_ id: UUID) {
+        guard !busy, !loadingConversations, id != conversationID,
+              let conversation = conversations.first(where: { $0.id == id }) else { return }
+        snapshotConversation()
+        openConversation(conversation)
+        saveConversations()
+    }
+
+    func renameConversation(_ id: UUID, title: String) {
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !busy, !loadingConversations, !title.isEmpty,
+              let index = conversations.firstIndex(where: { $0.id == id }) else { return }
+        conversations[index].title = title
+        saveConversations()
+    }
+
+    func deleteConversation(_ id: UUID) {
+        guard !busy, !loadingConversations else { return }
+        conversations.removeAll { $0.id == id }
+        if conversationID == id {
+            openConversation(conversations.max { $0.updatedAt < $1.updatedAt } ?? CodexConversation())
+        }
+        saveConversations()
+    }
+
+    func updateContext(notes: String, attachments: Set<String>) {
+        guard !busy, !loadingConversations else { return }
+        contextNotes = notes
+        self.attachments = attachments
+        snapshotConversation()
+        saveConversations()
+    }
+
+    private func openConversation(_ conversation: CodexConversation) {
+        if !conversations.contains(where: { $0.id == conversation.id }) {
+            conversations.append(conversation)
+        }
+        conversationID = conversation.id
+        entries = conversation.entries
+        attachments = conversation.attachments
+        contextNotes = conversation.notes
+        usage = conversation.usage
+        context = conversation.modelContext.flatMap { data in
+            (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
+        } ?? []
+    }
+
+    private func snapshotConversation() {
+        guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        var value = conversations[index]
+        value.entries = entries
+        value.attachments = attachments
+        value.notes = contextNotes
+        value.usage = usage
+        if context.isEmpty {
+            value.modelContext = nil
+        } else {
+            do { value.modelContext = try JSONSerialization.data(withJSONObject: context, options: .sortedKeys) }
+            catch { conversationError = "Could not save this session’s model context." }
+        }
+        if value != conversations[index] {
+            value.updatedAt = Date()
+            conversations[index] = value
+        }
+    }
+
+    private func saveConversations() {
+        guard let conversationStore, let scope = conversationScope, !loadingConversations else { return }
+        let catalog = CodexConversationCatalog(activeID: conversationID, conversations: conversations)
+        let previous = conversationWrite
+        conversationWrite = Task { [weak self] in
+            await previous?.value
+            do {
+                try await conversationStore.save(catalog, scope: scope)
+            } catch {
+                if self?.conversationScope == scope {
+                    self?.conversationError = "Could not save Codex sessions. \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private func reloadConversations() {
+        let identity = authentication == .apiKey ? keyProvider() :
+            chatGPTAccount.flatMap { $0.tokens == nil ? nil : $0.subject }
+        let scope = conversationProject.flatMap { project in
+            identity.map { CodexConversationStore.scope(project: project, authentication: authentication, identity: $0) }
+        }
+        snapshotConversation()
+        saveConversations()
+        stop()
+        task = nil
+        turnID = nil
+        busy = false
+        conversationScope = scope
+        conversationError = nil
+        conversations = []
+        openConversation(CodexConversation())
+        conversationLoadID = nil
+        loadingConversations = false
+        guard let conversationStore, let scope else { return }
+
+        let loadID = UUID()
+        conversationLoadID = loadID
+        loadingConversations = true
+        let previous = conversationWrite
+        Task { [weak self] in
+            await previous?.value
+            do {
+                let catalog = try await conversationStore.load(scope)
+                guard let self, conversationLoadID == loadID else { return }
+                conversations = catalog.conversations
+                let selected = conversations.first { $0.id == catalog.activeID }
+                openConversation(selected ?? conversations.max { $0.updatedAt < $1.updatedAt } ?? CodexConversation())
+                loadingConversations = false
+            } catch {
+                guard let self, conversationLoadID == loadID else { return }
+                conversationScope = nil
+                conversationError = "Could not load saved Codex sessions. \(error.localizedDescription)"
+                loadingConversations = false
+            }
+        }
+    }
+
     func send(_ prompt: String) {
         let prompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !busy, !prompt.isEmpty, canSend else { return }
@@ -465,6 +626,7 @@ final class CodexSession: ObservableObject {
         let effort = self.effort
         let access = workspaceAccess
         let attachments = attachments
+        let notes = contextNotes
         let web = webSearch
         let enabledServers = servers.filter(\.enabled)
         entries.append(CodexEntry(kind: .you, text: prompt))
@@ -474,11 +636,16 @@ final class CodexSession: ObservableObject {
             do {
                 try await run(prompt, id: id, model: selectedModel, effort: effort, apiModel: apiModel,
                               authentication: authentication, apiKey: key, authorizedPaths: attachments,
-                              workspaceAccess: access, web: web, servers: enabledServers)
+                              notes: notes, workspaceAccess: access, web: web, servers: enabledServers)
             } catch is CancellationError {
                 if turnID == id { entries.append(CodexEntry(kind: .error, text: "Turn stopped.")) }
             } catch {
                 if turnID == id { entries.append(CodexEntry(kind: .error, text: error.localizedDescription)) }
+            }
+            if turnID == id {
+                snapshotConversation()
+                saveConversations()
+                await conversationWrite?.value
             }
             if turnID == id {
                 busy = false
@@ -488,7 +655,8 @@ final class CodexSession: ObservableObject {
         }
     }
 
-    func decide(_ approved: Bool) {
+    func decide(_ approved: Bool, requestID: UUID? = nil) {
+        if let requestID, approval?.id != requestID { return }
         let waiting = decision
         decision = nil
         approval = nil
@@ -500,22 +668,11 @@ final class CodexSession: ObservableObject {
         decide(false)
     }
 
-    func reset() {
-        stop()
-        task = nil
-        turnID = nil
-        busy = false
-        context = []
-        attachments = []
-        entries = []
-        usage = CodexUsage()
-    }
-
-    private func ask(_ title: String, _ details: String) async throws -> Bool {
+    private func ask(_ title: String, _ details: String, kind: CodexApproval.Kind = .standard) async throws -> Bool {
         try Task.checkCancellation()
         let answer = await withCheckedContinuation { continuation in
             decision = continuation
-            approval = CodexApproval(title: title, detail: details)
+            approval = CodexApproval(title: title, detail: details, kind: kind)
         }
         try Task.checkCancellation()
         return answer
@@ -523,7 +680,7 @@ final class CodexSession: ObservableObject {
 
     private func run(_ prompt: String, id: UUID, model: String, effort: ReasoningEffort, apiModel: CodingModel?,
                      authentication: CodexAuthentication, apiKey: String?, authorizedPaths: Set<String>,
-                     workspaceAccess: Bool, web: Bool, servers: [MCPConnection]) async throws {
+                     notes: String, workspaceAccess: Bool, web: Bool, servers: [MCPConnection]) async throws {
         var input = context
         var text = prompt
         var attachmentBytes = 0
@@ -538,10 +695,15 @@ final class CodexSession: ObservableObject {
             text += "\n\nAttached file \(path):\n\(contents)"
         }
         input.append(["role": "user", "content": text])
+        let contextMessage: [[String: Any]] = notes.isEmpty ? [] :
+            [["role": "user", "content": "Context for this session:\n\(notes)"]]
+        let workspaceTools = Self.toolDefinitions.filter {
+            workspaceAccess || $0["name"] as? String != "run_terminal"
+        }
         var tools: [[String: Any]]
         var directTools: [String: [String: (DirectMCPServer, DirectMCPServer.Tool)]] = [:]
         if authentication == .chatGPT {
-            tools = [Self.namespace("workspace", "Tools for the local project.", Self.toolDefinitions)]
+            tools = [Self.namespace("workspace", "Tools for the local project.", workspaceTools)]
             for server in servers {
                 try Task.checkCancellation()
                 let connection = DirectMCPServer(server)
@@ -560,16 +722,17 @@ final class CodexSession: ObservableObject {
                 }
             }
         } else {
-            tools = Self.toolDefinitions + servers.map(\.apiTool)
+            tools = workspaceTools + servers.map(\.apiTool)
         }
         if web { tools.append(["type": "web_search"]) }
 
-        for _ in 0..<12 {
+        while true {
             try Task.checkCancellation()
             let token: String
             if let apiKey { token = apiKey } else { token = try await chatGPTToken() }
             try Task.checkCancellation()
-            let body = Self.responsesBody(model: model, input: input, tools: tools, authentication: authentication, effort: effort)
+            let body = Self.responsesBody(model: model, input: contextMessage + input, tools: tools,
+                                          authentication: authentication, effort: effort)
             var entryID: UUID?
             let response: [String: Any]
             do {
@@ -662,6 +825,8 @@ final class CodexSession: ObservableObject {
                     } catch {
                         result = error.localizedDescription
                     }
+                    try Task.checkCancellation()
+                    guard turnID == id else { throw CancellationError() }
                     let label = remote.map { "\($0.0.configuration.label) · \($0.1.name)" } ?? name
                     entries.append(CodexEntry(kind: .tool, text: "\(label)\n\(String(result.prefix(280)))"))
                     replies.append(["type": "function_call_output", "call_id": call, "output": String(result.prefix(24_000))])
@@ -686,9 +851,8 @@ final class CodexSession: ObservableObject {
                 return
             }
             input.append(contentsOf: replies)
+            context = input
         }
-        context = input
-        throw WorkspaceError("This turn reached its tool-call limit. Send a follow-up to continue.")
     }
 
     static func responsesBody(model: String, input: [[String: Any]], tools: [[String: Any]],
@@ -813,11 +977,21 @@ final class CodexSession: ObservableObject {
             await onChangeWorkspace?()
             return "Applied edit to \(path)."
         case "run_terminal":
+            guard workspaceAccess, self.workspaceAccess else {
+                throw WorkspaceError("Enable Read Workspace Files to run commands in the project.")
+            }
             let command = try argument("command")
+            guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !command.utf8.contains(0) else {
+                throw WorkspaceError("Supply a valid shell command.")
+            }
             guard command.count <= 4000 else { throw WorkspaceError("Command is too long.") }
-            guard try await ask("Run in the project terminal", command) else { return "User denied the command." }
+            guard let project = await workspace.selected else { throw WorkspaceError("Open a project first.", "missing") }
+            guard try await ask("Run in the project terminal", command, kind: .terminal) else { return "User denied the command." }
+            guard self.workspaceAccess else { throw WorkspaceError("Workspace access was turned off.") }
+            let directory = try await workspace.terminalDirectory(for: project)
             try Task.checkCancellation()
-            let result = try await workspace.terminal(command, changeDirectory: false)
+            let result = try await runTerminal(command, directory)
+            try Task.checkCancellation()
             await onChangeWorkspace?()
             return "Exit \(result.status)\n\(result.output)"
         default:
@@ -868,7 +1042,7 @@ final class CodexSession: ObservableObject {
         function("git_diff", "Show the Git diff of one workspace file.", ["path": "string", "staged": "boolean"]),
         function("propose_edit", "Replace exactly one occurrence of old_text. Use empty old_text to fill an empty or new file. Requires approval.",
                  ["path": "string", "old_text": "string", "new_text": "string"]),
-        function("run_terminal", "Request a supported Git or file command in the local project terminal. Requires approval.",
+        function("run_terminal", "Run a non-interactive shell command in the on-device Alpine Linux environment. Each command starts in /workspace and uses the terminal's installed packages. Returns combined stdout, stderr, and the exit code. Requires approval. The user can stop a running command.",
                  ["command": "string"])
     ]
 

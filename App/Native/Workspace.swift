@@ -41,8 +41,27 @@ struct GitCredential: Codable {
     var username: String
     var token: String
 
+    static func repositoryAccount(_ url: URL) -> String? {
+        guard let host = Host(remote: url) else { return nil }
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        var path = parts.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if host.address == "github.com" {
+            path = path.lowercased()
+            if path.hasSuffix(".git") { path.removeLast(4) }
+        }
+        guard !path.isEmpty else { return nil }
+        return "git:https-repository:\(host.address)/\(path)"
+    }
+
+    static func repository(for url: URL, read: (String) -> String? = Secrets.read) -> GitCredential? {
+        repositoryAccount(url).flatMap(read).flatMap(decode)
+    }
+
     static func load(_ url: URL, read: (String) -> String? = Secrets.read) -> GitCredential? {
         guard let host = Host(remote: url) else { return nil }
+        if let credential = repository(for: url, read: read) {
+            return credential
+        }
         if let shared = read(host.account) {
             return decode(shared)
         }
@@ -54,11 +73,15 @@ struct GitCredential: Codable {
     }
 
     func save(for host: Host) throws {
+        try save(account: host.account)
+    }
+
+    func save(account: String) throws {
         guard !username.isEmpty, !token.isEmpty, !username.utf8.contains(0), !token.utf8.contains(0) else {
             throw WorkspaceError("Enter a Git username and access token.")
         }
         let text = String(decoding: try JSONEncoder().encode(self), as: UTF8.self)
-        try Secrets.save(text, key: host.account)
+        try Secrets.save(text, key: account)
     }
 
     static func remove(for host: Host) throws {
@@ -198,6 +221,11 @@ actor Workspace {
             throw WorkspaceError("The project directory is unavailable.", "missing")
         }
         return directory
+    }
+
+    func terminalDirectory(for name: String) throws -> URL {
+        guard selected == name else { throw WorkspaceError("The active project changed.") }
+        return try root()
     }
 
     func path(_ path: String) throws -> String {
@@ -416,9 +444,9 @@ actor Workspace {
         case ("help", 0):
             output = """
             pwd  cd [dir]  ls [dir]  cat file  mkdir dir  touch file  cp from to  mv from to  rm file  clear
-            git init | status | diff [--staged] [path] | add path | commit -m "message" | log
+            git init | status | diff [--staged] [path] | add path | add -A | commit -m "message" | log
             git config user.name "Name" | git config user.email "you@example.com"
-            git branch [name] | switch name | remote add origin https://… | fetch | pull | push
+            git branch [name] | switch name | remote add origin https://… | remote set-url --push origin https://… | fetch | pull | push
             """
         case ("pwd", 0):
             output = "/" + base
@@ -474,8 +502,10 @@ actor Workspace {
         if isLink(metadata) || (fm.fileExists(atPath: metadata.path) && (try? stamp(metadata).kind) != 2) {
             throw WorkspaceError("This Git metadata is outside the project.", "denied")
         }
-        if cmd == "remote", args.count == 4, args[1] == "add" || args[1] == "set-url" {
-            args[3] = try httpsURL(args[3]).absoluteString
+        if cmd == "remote", (args.count == 4 && ["add", "set-url"].contains(args[1])) ||
+            (args.count == 5 && Array(args[1...3]) == ["set-url", "--push", "origin"]) {
+            let last = args.count - 1
+            args[last] = try httpsURL(args[last]).absoluteString
         }
         if cmd == "add" || cmd == "diff" {
             var isPath = false
@@ -515,7 +545,11 @@ actor Workspace {
             for secret in secrets.compactMap({ $0 }) where !secret.isEmpty {
                 message = message.replacingOccurrences(of: secret, with: "[redacted]")
             }
-            message += "Push host: \(host.address)\n"
+            message += "Push destination: \(host.address)\(remote.path)\n"
+            if host.address == "github.com", credential?.token.hasPrefix("github_pat_") == true,
+               message.contains("403") {
+                message += "Check the fine-grained token’s resource owner, repository access, Contents (read and write), and organization approval.\n"
+            }
             if pushAuthorization != nil {
                 message += "Authentication: saved HTTPS credentials configured for the push request.\n"
             } else {

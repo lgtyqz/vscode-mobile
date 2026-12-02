@@ -6,7 +6,7 @@ import SwiftUI
 @MainActor
 final class AppModel: NSObject, ObservableObject, WKScriptMessageHandlerWithReply, WKNavigationDelegate, @preconcurrency SFSafariViewControllerDelegate {
     enum Panel: String, Identifiable {
-        case projects, terminal, git, codex, settings
+        case projects, git, codex, settings
         var id: String { rawValue }
     }
 
@@ -17,8 +17,6 @@ final class AppModel: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
     @Published var busy = false
     @Published var failure: String?
     @Published var startupFailure: String?
-    @Published var terminalLines: [String] = []
-    @Published var terminalHistory: [String] = []
     @Published var gitStatus = ""
     @Published var gitDiff = ""
     @Published var gitPushOutput = ""
@@ -30,14 +28,30 @@ final class AppModel: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
     private var appURL: URL?
     private var watchTask: Task<Void, Never>?
     private var startupTask: Task<Void, Never>?
+    private let linuxTerminal = LinuxTerminal.shared
+    private let terminalActivity: TerminalBackgroundActivity
+    @Published private(set) var terminalID: UUID?
+    private var terminalClientID: UUID?
+    private var terminalStartup: Task<Void, Error>?
+    private var switchingProject = false
     private var signInBrowser: SFSafariViewController?
     private var signInTimeout: Task<Void, Never>?
     private var signInID: UUID?
 
     override init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         workspace = Workspace(projects: docs.appendingPathComponent("Workspaces"))
-        codex = CodexSession(workspace: workspace)
+        let activity = TerminalBackgroundActivity()
+        terminalActivity = activity
+        codex = CodexSession(workspace: workspace,
+                             conversationStore: CodexConversationStore(directory: support.appendingPathComponent("Codex")),
+                             runTerminal: { command, project in
+                                 let id = UUID()
+                                 activity.begin(id)
+                                 defer { activity.end(id) }
+                                 return try await LinuxTerminal.shared.run(command, in: project)
+                             })
         let config = WKWebViewConfiguration()
         config.defaultWebpagePreferences.preferredContentMode = .mobile
         webView = WKWebView(frame: .zero, configuration: config)
@@ -49,6 +63,10 @@ final class AppModel: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
         webView.isOpaque = false
         webView.backgroundColor = UIColor(red: 30 / 255, green: 30 / 255, blue: 30 / 255, alpha: 1)
         codex.onChangeWorkspace = { [weak self] in await self?.publishChanges() }
+    }
+
+    func applicationBecameActive() {
+        terminalActivity.renew()
     }
 
     func signInWithChatGPT() {
@@ -109,6 +127,7 @@ final class AppModel: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
             if let current = UserDefaults.standard.string(forKey: "project"), projects.contains(current) {
                 try await workspace.select(current)
                 project = current
+                codex.selectProject(current)
             }
             guard let assets = Bundle.main.url(forResource: "Workbench", withExtension: nil),
                   FileManager.default.fileExists(atPath: assets.appendingPathComponent("index.html").path) else {
@@ -142,6 +161,7 @@ final class AppModel: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
         guard let appURL, var parts = URLComponents(url: appURL, resolvingAgainstBaseURL: false) else { return }
         if let project { parts.queryItems = [URLQueryItem(name: "project", value: project)] }
         ready = false
+        terminalClientID = nil
         startupFailure = nil
         startupTask?.cancel()
         startupTask = Task { [weak self] in
@@ -155,6 +175,8 @@ final class AppModel: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
     func chooseProject(_ name: String) async {
         guard name != project else { panel = nil; return }
         await perform {
+            self.switchingProject = true
+            defer { self.switchingProject = false }
             if self.ready {
                 let success = try await self.webView.callAsyncJavaScript(
                     "return await mobileCommand('workbench.action.files.saveAll');", arguments: [:],
@@ -162,11 +184,12 @@ final class AppModel: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
                 )
                 if success as? Bool == false { throw WorkspaceError("Resolve open file changes before switching projects.") }
             }
+            self.codex.stop()
             try await self.workspace.select(name)
-            self.codex.reset()
+            self.codex.selectProject(name)
+            await self.linuxTerminal.cancelCommand()
+            await self.closeTerminal()
             self.project = name
-            self.terminalLines = []
-            self.terminalHistory = []
             self.gitPushOutput = ""
             UserDefaults.standard.set(name, forKey: "project")
             self.panel = nil
@@ -205,24 +228,6 @@ final class AppModel: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
                          arguments: ["action": command, "file": filePath as Any? ?? NSNull()], contentWorld: .page)
             } catch { failure = error.localizedDescription }
         }
-    }
-
-    func terminal(_ line: String) async {
-        let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !busy else { return }
-        terminalHistory.append(text)
-        if text == "clear" { terminalLines = []; return }
-        terminalLines.append("$ " + text)
-        busy = true
-        defer { busy = false }
-        do {
-            let result = try await workspace.terminal(text)
-            if !result.output.isEmpty { terminalLines.append(result.output) }
-        } catch {
-            terminalLines.append(error.localizedDescription)
-        }
-        if terminalLines.count > 300 { terminalLines.removeFirst(terminalLines.count - 300) }
-        await publishChanges()
     }
 
     func refreshGit() async {
@@ -306,9 +311,17 @@ final class AppModel: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
             ready = true
             startupTask?.cancel()
             startupFailure = nil
+            if terminalID != nil && terminalClientID == nil { command("mobile.terminal") }
             return NSNull()
-        case "projects", "terminal", "sourceControl", "codex":
+        case "projects", "sourceControl", "codex":
             panel = action == "sourceControl" ? .git : Panel(rawValue: action)
+            return NSNull()
+        case "terminalStart", "terminalRead", "terminalWrite", "terminalResize", "terminalClose":
+            return try await terminalRequest(action, args)
+        case "readEditorClipboard":
+            return UIPasteboard.general.string ?? ""
+        case "writeEditorClipboard":
+            UIPasteboard.general.string = try arg(args, "text")
             return NSNull()
         case "watch":
             try await workspace.watch(try arg(args, "id"), try arg(args, "path"))
@@ -349,6 +362,84 @@ final class AppModel: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
         return NSNull()
     }
 
+    private func terminalRequest(_ action: String, _ args: [String: Any]) async throws -> Any {
+        guard let client = UUID(uuidString: try arg(args, "id")) else { throw WorkspaceError("Invalid terminal session.") }
+        func dimensions() throws -> (UInt16, UInt16) {
+            guard let columns = args["columns"] as? Int, (1...1024).contains(columns),
+                  let rows = args["rows"] as? Int, (1...1024).contains(rows) else {
+                throw WorkspaceError("Invalid terminal dimensions.")
+            }
+            return (UInt16(columns), UInt16(rows))
+        }
+        if action == "terminalStart" {
+            guard ready, !switchingProject, let project else { throw WorkspaceError("Open a project to start its Linux terminal.") }
+            guard terminalClientID == nil else { throw WorkspaceError("The Linux terminal is already open.") }
+            let (columns, rows) = try dimensions()
+            terminalClientID = client
+            let reattaching = terminalID != nil
+            let id = terminalID ?? UUID()
+            if !reattaching {
+                terminalID = id
+                terminalActivity.begin(id)
+                terminalStartup = Task { [workspace, linuxTerminal] in
+                    let directory = try await workspace.terminalDirectory(for: project)
+                    try Task.checkCancellation()
+                    try await linuxTerminal.start(id, project: directory, columns: columns, rows: rows)
+                }
+            }
+            do {
+                try await terminalStartup?.value
+                guard terminalClientID == client else {
+                    throw WorkspaceError("The terminal view changed.")
+                }
+                if reattaching { try await linuxTerminal.resize(id, columns: columns, rows: rows) }
+            } catch {
+                if terminalClientID == client { await closeTerminal() }
+                throw error
+            }
+            return NSNull()
+        }
+        // A reloaded workbench gets a new client ID for the same native shell.
+        guard terminalClientID == client, let id = terminalID else {
+            throw WorkspaceError("The Linux terminal session has ended.", "missing")
+        }
+        switch action {
+        case "terminalRead":
+            let result = try await linuxTerminal.read(id)
+            var reply: [String: Any] = ["data": result.data]
+            if let exitCode = result.exitCode {
+                if terminalClientID == client { await closeTerminal() }
+                reply["exitCode"] = exitCode
+            }
+            return reply
+        case "terminalWrite":
+            let encoded = try arg(args, "data")
+            guard encoded.utf8.count <= 10924,
+                  let data = Data(base64Encoded: encoded), data.count <= 8192 else {
+                throw WorkspaceError("Invalid terminal input.")
+            }
+            return try await linuxTerminal.write(id, data: data)
+        case "terminalResize":
+            let (columns, rows) = try dimensions()
+            try await linuxTerminal.resize(id, columns: columns, rows: rows)
+        case "terminalClose":
+            await closeTerminal()
+        default:
+            throw WorkspaceError("Unsupported terminal operation.")
+        }
+        return NSNull()
+    }
+
+    private func closeTerminal() async {
+        guard let id = terminalID else { return }
+        terminalID = nil
+        terminalClientID = nil
+        terminalStartup?.cancel()
+        terminalStartup = nil
+        await linuxTerminal.close(id)
+        terminalActivity.end(id)
+    }
+
     private func arg(_ arguments: [String: Any], _ key: String) throws -> String {
         guard let value = arguments[key] as? String else { throw WorkspaceError("Missing \(key).") }
         return value
@@ -367,6 +458,40 @@ final class AppModel: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { loadProject() }
+}
+
+@MainActor
+private final class TerminalBackgroundActivity {
+    private var operations: Set<UUID> = []
+    private var task: UIBackgroundTaskIdentifier = .invalid
+
+    func begin(_ id: UUID) {
+        if operations.insert(id).inserted && operations.count == 1 { requestTime() }
+    }
+
+    func end(_ id: UUID) {
+        operations.remove(id)
+        if operations.isEmpty { releaseTime() }
+    }
+
+    func renew() {
+        releaseTime()
+        if !operations.isEmpty { requestTime() }
+    }
+
+    private func requestTime() {
+        task = UIApplication.shared.beginBackgroundTask(withName: "Linux Terminal") { [weak self] in
+            // Release the assertion on expiration. The guest can resume when iOS runs the app again.
+            self?.releaseTime()
+        }
+    }
+
+    private func releaseTime() {
+        guard task != .invalid else { return }
+        let previous = task
+        task = .invalid
+        UIApplication.shared.endBackgroundTask(previous)
+    }
 }
 
 private final class WeakScriptHandler: NSObject, WKScriptMessageHandlerWithReply {

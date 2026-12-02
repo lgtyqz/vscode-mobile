@@ -17,8 +17,36 @@ def replace(path, old, new):
     file.write_text(source.replace(old, new))
 
 
-shutil.copyfile(root / "Workbench/mobileWorkspace.ts", upstream / "src/vs/workbench/browser/mobileWorkspace.ts")
+for name in ("mobileWorkspace.ts", "mobileEditing.ts", "mobileTerminal.ts", "mobileTerminalScroll.ts", "mobileTerminalKeys.ts"):
+    shutil.copyfile(root / "Workbench" / name, upstream / "src/vs/workbench/browser" / name)
 shutil.copyfile(root / "Workbench/start.ts", upstream / "src/vs/code/browser/workbench/workbench.ts")
+embedder = "src/vs/workbench/services/terminal/common/embedderTerminalService.ts"
+replace(embedder, "\topen(): void;", "\topen(columns: number, rows: number): void;")
+replace(embedder, "\t//   handleInput?(data: string): void;\n\t//   setDimensions?(dimensions: TerminalDimensions): void;",
+        "\thandleInput?(data: string): void;\n\tsetDimensions?(columns: number, rows: number): void;")
+replace(embedder, "new EmbedderTerminalProcess(terminalId, options.pty)",
+        "new EmbedderTerminalProcess(terminalId, options.pty, cols, rows)")
+replace(embedder, "pty: IEmbedderTerminalPty\n\t)", "pty: IEmbedderTerminalPty,\n\t\tprivate readonly _cols: number,\n\t\tprivate readonly _rows: number\n\t)")
+replace(embedder, "this._pty.open();", "this._pty.open(this._cols, this._rows);")
+replace(embedder, "input(): void {\n\t\t// not supported\n\t}",
+        "input(data: string): void {\n\t\tthis._pty.handleInput?.(data);\n\t}")
+replace(embedder, "resize(): void {\n\t\t// no-op\n\t}",
+        "resize(columns: number, rows: number): void {\n\t\tthis._pty.setDimensions?.(columns, rows);\n\t}")
+xterm = "src/vs/workbench/contrib/terminal/browser/xterm/xtermTerminal.ts"
+replace(xterm, "import * as dom from",
+        "import { installTerminalTouchScroll } from '../../../../browser/mobileTerminalScroll.js';\nimport * as dom from")
+terminal_screen = """const screen = container.querySelector<HTMLElement>('.xterm-screen')!;
+		if (screen.ownerDocument.body.classList.contains('mobile-workspace')) {
+			ad.add(installTerminalTouchScroll(screen, this.raw));
+		}
+		return screen;"""
+old_terminal_screen = (terminal_screen if terminal_screen in (upstream / xterm).read_text()
+                       else "return this._attached?.container.querySelector('.xterm-screen')!;")
+replace(xterm, old_terminal_screen, terminal_screen.replace(
+    "ad.add(installTerminalTouchScroll(screen, this.raw));",
+    "ad.add(installTerminalTouchScroll(screen, this.raw));\n\t\t\tad.add(installTerminalKeys(this.raw.element, this.raw));"))
+replace(xterm, "import { installTerminalTouchScroll } from",
+        "import { installTerminalKeys } from '../../../../browser/mobileTerminalKeys.js';\nimport { installTerminalTouchScroll } from")
 replace(
     "src/vs/workbench/browser/web.main.ts",
     "import { IInstantiationService, ServicesAccessor }",
@@ -41,7 +69,19 @@ replace(
 replace("src/vs/platform/quickinput/browser/quickInputBox.ts",
         "this.findInput.focus();", "this.findInput.inputBox.inputElement.focus({ preventScroll: true });")
 controller = "src/vs/editor/browser/controller/"
-shutil.copyfile(root / "Workbench/touchSelection.ts", upstream / (controller + "touchSelection.ts"))
+for name in ("touchSelection.ts", "touchCoordinates.ts"):
+    shutil.copyfile(root / "Workbench" / name, upstream / controller / name)
+mouse = controller + "mouseHandler.ts"
+replace(mouse, "import { HitTestContext", "import { renderedTouchPosition } from './touchCoordinates.js';\nimport { HitTestContext")
+replace(mouse, "return this.mouseTargetFactory.createMouseTarget(this.viewHelper.getLastRenderData(), editorPos, pos, relativePos, null);",
+        "if (this.viewHelper.viewDomNode.ownerDocument.body.classList.contains('mobile-workspace')) {\n"
+        "\t\t\tconst position = renderedTouchPosition(this._context, this.viewHelper, relativePos);\n"
+        "\t\t\tif (position) {\n"
+        "\t\t\t\tconst injectedText = this._context.viewModel.getInjectedTextAt(position);\n"
+        "\t\t\t\treturn MouseTarget.createContentText(null, position.column, position, null, { injectedText, mightBeForeignElement: false });\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t\treturn this.mouseTargetFactory.createMouseTarget(this.viewHelper.getLastRenderData(), editorPos, pos, relativePos, null);")
 replace(controller + "pointerHandler.ts", "import { BrowserFeatures }",
         "import { installTouchSelection } from './touchSelection.js';\nimport { BrowserFeatures }")
 pointer = controller + "pointerHandler.ts"
@@ -57,21 +97,37 @@ previous_touch_handler = (
 )
 if previous_touch_handler in (upstream / pointer).read_text():
     replace(pointer, previous_touch_handler, pointer_start)
+current_touch_handler = (
+    "this._lastPointerType = 'mouse';\n"
+    "\t\tif (platform.isIOS) {\n"
+    "\t\t\tthis._register(installTouchSelection(this.viewHelper.linesContentDomNode, (x, y, extend) => {\n"
+    "\t\t\t\tconst target = this.getTargetAtClientPoint(x, y);\n"
+    "\t\t\t\tif (target?.position) {\n"
+    "\t\t\t\t\tif (!extend) { this.viewHelper.focusTextArea(); }\n"
+    "\t\t\t\t\tthis._dispatchGestureTarget(target, 1, extend);\n"
+    "\t\t\t\t}\n"
+    "\t\t\t}));\n\t\t}\n\n"
+)
+if current_touch_handler in (upstream / pointer).read_text():
+    replace(pointer, current_touch_handler, pointer_start)
 replace(pointer, pointer_start,
         "this._lastPointerType = 'mouse';\n"
-        "\t\tif (platform.isIOS) {\n"
-        "\t\t\tthis._register(installTouchSelection(this.viewHelper.linesContentDomNode, (x, y, extend) => {\n"
+        "\t\tif (document.body.classList.contains('mobile-workspace')) {\n"
+        "\t\t\tthis._register(installTouchSelection(this.viewHelper.linesContentDomNode, (x, y, count, extend) => {\n"
         "\t\t\t\tconst target = this.getTargetAtClientPoint(x, y);\n"
-        "\t\t\t\tif (target?.position) {\n"
-        "\t\t\t\t\tif (!extend) { this.viewHelper.focusTextArea(); }\n"
-        "\t\t\t\t\tthis._dispatchGestureTarget(target, 1, extend);\n"
-        "\t\t\t\t}\n"
-        "\t\t\t}));\n\t\t}\n\n")
+        "\t\t\t\tif (target?.position) { this._dispatchGestureTarget(target, count, extend); }\n"
+        "\t\t\t}, () => this.viewHelper.focusTextArea()));\n\t\t}\n\n")
+replace(pointer,
+        "const isPhone = platform.isIOS || (platform.isAndroid && platform.isMobile);",
+        "const isPhone = platform.isIOS || (platform.isAndroid && platform.isMobile) || document.body.classList.contains('mobile-workspace');")
 replace(pointer, "false);\n\t\tif (target.position) {\n\t\t\tthis.viewController.dispatchMouse",
         "false);\n\t\tthis._dispatchGestureTarget(target, event.tapCount, inSelectionMode);\n\t}\n\n"
         "\tprivate _dispatchGestureTarget(target: IMouseTarget, tapCount: number, inSelectionMode: boolean): void {\n"
         "\t\tif (target.position) {\n\t\t\tthis.viewController.dispatchMouse")
 replace(pointer, "mouseDownCount: event.tapCount,", "mouseDownCount: tapCount,")
+replace(pointer,
+        "this.viewHelper.focusTextArea();\n\t\tthis._dispatchGesture(event, /*inSelectionMode*/false);",
+        "this._dispatchGesture(event, /*inSelectionMode*/false);\n\t\tthis.viewHelper.focusTextArea();")
 # Give the iOS keyboard surrounding lines and forward native selection handles
 # and spacebar-trackpad movements through Monaco's offset-to-model mapping.
 textarea = "src/vs/editor/browser/controller/editContext/textArea/"
@@ -133,6 +189,19 @@ replace(native_input, "inputLatency.onSelectionChange();\n\t\t\tconst _newSelect
 replace(native_input, "textAreaState.writeToTextArea(reason, this._textArea, this._hasFocus);",
         "textAreaState.writeToTextArea(reason, this._textArea, this._hasFocus);\n"
         "\t\tif (isIOS) { this._lastNativeSelection = [this._textArea.getSelectionStart(), this._textArea.getSelectionEnd()]; }")
+replace(native_input, "hasFocus(): boolean;",
+        "hasFocus(): boolean;\n\tfocusForKeyboard?(): void;")
+replace(native_input, "public hasFocus(): boolean {",
+        "public focusForKeyboard(): void {\n\t\tthis._actual.focus({ preventScroll: true });\n\t}\n\n"
+        "\tpublic hasFocus(): boolean {")
+replace(native_input, "public focusTextArea(): void {\n",
+        "public focusTextArea(): void {\n"
+        "\t\tif (isIOS) { this._textArea.focusForKeyboard?.(); }\n")
+replace(native_input, "const typeInput = TextAreaState.deduceInput(this._textAreaState, newState, /*couldBeEmojiInput*/this._OS === OperatingSystem.Macintosh);",
+        "const typeInput = TextAreaState.deduceInput(this._textAreaState, newState, /*couldBeEmojiInput*/this._OS === OperatingSystem.Macintosh);\n"
+        "\t\t\tif (isIOS && (e.inputType === 'insertText' || e.inputType === 'insertReplacementText')) {\n"
+        "\t\t\t\ttypeInput.text = typeInput.text.replace(/[“”]/g, '\"').replace(/[‘’]/g, \"'\");\n"
+        "\t\t\t}")
 # The native cursor needs complete neighbouring lines even with accessibility disabled.
 replace(textarea + "textAreaEditContext.ts",
         "wrappingColumn !== -1 && this._accessibilitySupport !== AccessibilitySupport.Disabled",
@@ -144,6 +213,34 @@ replace(textarea + "textAreaEditContext.ts",
         "this._viewController.setSelection(modelSelection);",
         "this._viewController.setSelection(modelSelection);\n"
         "\t\t\tif (platform.isIOS) { this._context.viewModel.revealPrimaryCursor('keyboard', true, true); }")
+# Give UIKit a real multiline hit area around the caret. A one-row textarea
+# clips the native selection handles and the spacebar trackpad's vertical range.
+replace(textarea + "textAreaEditContext.ts", "import { FastDomNode, createFastDomNode }",
+        "import { Gesture } from '../../../../../base/browser/touch.js';\nimport { FastDomNode, createFastDomNode }")
+replace(textarea + "textAreaEditContext.ts", "PartFingerprints.write(this.textArea, PartFingerprint.TextArea);",
+        "PartFingerprints.write(this.textArea, PartFingerprint.TextArea);\n"
+        "\t\tif (platform.isIOS) { this._register(Gesture.ignoreTarget(this.textArea.domNode)); }")
+render_anchor = "// The primary cursor is in the viewport (at least vertically) => place textarea on the cursor"
+replace(textarea + "textAreaEditContext.ts", render_anchor, """if (platform.isIOS) {
+			const input = this.textArea.domNode;
+			const state = this._textAreaInput.textAreaState;
+			const selection = this._selections[0];
+			const before = (state.newlineCountBeforeSelection ?? newlinecount(input.value.slice(0, input.selectionStart)))
+				+ selection.positionLineNumber - selection.startLineNumber;
+			const above = Math.min(before, 3) * this._lineHeight;
+			const boxTop = Math.max(0, top - above);
+			const height = Math.min(this._contentHeight - boxTop, top - boxTop + 4 * this._lineHeight);
+			this._doRender({
+				lastRenderPosition: this._primaryCursorPosition,
+				top: boxTop, left: this._contentLeft, width: this._contentWidth, height,
+				useCover: false
+			});
+			input.scrollTop = Math.max(0, before * this._lineHeight - (top - boxTop));
+			input.scrollLeft = this._scrollLeft;
+			return;
+		}
+
+		""" + render_anchor)
 # Adjacent context lets the keyboard move back across the start of a page.
 reader = controller + "editContext/screenReaderUtils.ts"
 replace(reader, "import { EndOfLinePreference }",
@@ -192,7 +289,20 @@ product_file = upstream / "product.json"
 product = json.loads(product_file.read_text())
 product.update(nameShort="Mobile Workspace", nameLong="Mobile Workspace", builtInExtensions=[])
 product.pop("webviewContentExternalBaseUrlTemplate", None)
+product["extensionsGallery"] = {
+    "serviceUrl": "https://open-vsx.org/vscode/gallery",
+    "itemUrl": "https://open-vsx.org/vscode/item",
+    "resourceUrlTemplate": "https://open-vsx.org/vscode/unpkg/{publisher}/{name}/{version}/{path}",
+    "extensionUrlTemplate": "https://open-vsx.org/vscode/gallery/{publisher}/{name}/latest",
+}
 product_file.write_text(json.dumps(product, indent=2) + "\n")
+
+# Preserve existing installations when adding a batch of web extensions.
+replace(
+    "src/vs/workbench/services/extensionManagement/browser/webExtensionsScannerService.ts",
+    "webExtensions.some(extension => !areSameExtensions(installedExtension.identifier, extension.identifier))",
+    "webExtensions.every(extension => !areSameExtensions(installedExtension.identifier, extension.identifier))",
+)
 
 dest = upstream / ".build/web/extensions"
 for name in ("theme-defaults", "javascript", "typescript-basics", "json", "html", "css",

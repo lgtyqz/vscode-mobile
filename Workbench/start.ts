@@ -1,12 +1,12 @@
 import { URI } from '../../../base/common/uri.js';
-import { create, commands } from '../../../workbench/workbench.web.main.internal.js';
+import { create, commands, window as workbenchWindow } from '../../../workbench/workbench.web.main.internal.js';
 import { iphone } from '../../../workbench/browser/mobileWorkspace.js';
+import { MobileTerminal } from '../../../workbench/browser/mobileTerminal.js';
 
 const path = new URL(location.href).searchParams.get('project');
 const folder = path ? { folderUri: URI.from({ scheme: 'iphone', path: '/' + path }) } : undefined;
 const options = [
 	{ id: 'mobile.projects', label: 'Mobile Workspace: Open Project', action: 'projects' },
-	{ id: 'mobile.terminal', label: 'Mobile Workspace: Terminal', action: 'terminal' },
 	{ id: 'mobile.git', label: 'Mobile Workspace: Source Control', action: 'sourceControl' },
 	{ id: 'mobile.codex', label: 'Mobile Workspace: Codex', action: 'codex' }
 ];
@@ -27,7 +27,7 @@ create(document.body, {
 		'window.commandCenter': false,
 		'window.titleBarStyle': 'custom',
 		'editor.minimap.enabled': false,
-		'editor.fontSize': 14,
+		'editor.fontSize': 16,
 		'editor.wordWrap': 'on',
 		'editor.glyphMargin': false,
 		'editor.links': false,
@@ -37,10 +37,41 @@ create(document.body, {
 		'telemetry.telemetryLevel': 'off',
 		'security.workspace.trust.enabled': false
 	},
-	commands: options.map(option => ({
-		id: option.id, label: option.label, handler: () => iphone(option.action)
-	}))
+	commands: [
+		...options.map(option => ({ id: option.id, label: option.label, handler: () => iphone(option.action) })),
+		{ id: 'mobile.terminal', label: 'Mobile Workspace: Terminal', handler: toggleTerminal }
+	]
 });
+
+let terminal: MobileTerminal | undefined;
+let terminalClosing: Promise<unknown> = Promise.resolve();
+async function toggleTerminal(): Promise<void> {
+	if (!folder) {
+		await workbenchWindow.showInformationMessage('Open a project to start its Linux terminal.');
+		return;
+	}
+	if (terminal) {
+		await commands.executeCommand('workbench.action.terminal.toggleTerminal');
+		return;
+	}
+	const session = new MobileTerminal(
+		completion => {
+			if (terminal === session) {
+				terminal = undefined;
+				terminalClosing = completion;
+			}
+		},
+		message => { void workbenchWindow.showInformationMessage(message); }
+	);
+	terminal = session;
+	try {
+		await terminalClosing;
+		await workbenchWindow.createTerminal({ name: 'Alpine Linux', pty: session });
+	} catch (error) {
+		session.close();
+		throw error;
+	}
+}
 
 const root = globalThis as typeof globalThis & { mobileCommand?: (action: string, path?: string) => Promise<unknown> };
 let drawer: string | undefined;
@@ -53,7 +84,7 @@ root.mobileCommand = (action, filePath) => {
 	if (action === 'open' && filePath) {
 		return commands.executeCommand('vscode.open', URI.from({ scheme: 'iphone', path: filePath }));
 	}
-	if (action === 'explorer' || action === 'search') {
+	if (action === 'explorer' || action === 'search' || action === 'extensions') {
 		if (drawer === action && document.querySelector('.monaco-workbench .part.sidebar.mobile-sidebar-open')) {
 			return closeDrawer();
 		}

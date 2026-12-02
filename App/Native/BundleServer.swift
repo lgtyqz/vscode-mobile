@@ -116,12 +116,15 @@ final class BundleServer {
         let workerScript = "out/vs/workbench/services/extensions/worker/webWorkerExtensionHostIframe.html"
         let scriptHash = asset == workerScript ? " 'sha256-xM2KVDKIoeb8vVxk4ezEUsxdTZh5wFnKO3YmFhy9tkk='" : ""
         respond(connection, status: "200 OK", data: data, mime: mime[location.pathExtension] ?? "application/octet-stream",
-                headOnly: first[0] == "HEAD", scriptHash: scriptHash)
+                headOnly: first[0] == "HEAD", scriptHash: scriptHash, extensionHost: asset == workerScript)
     }
 
     private func respond(_ connection: NWConnection, status: String, data: Data = Data(),
-                         mime: String = "text/plain", headOnly: Bool = false, scriptHash: String = "", sensitive: Bool = false) {
-        let policy = "default-src 'none'; script-src 'self' 'unsafe-eval' blob:\(scriptHash); style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' blob:; worker-src 'self' blob:; frame-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'self'; object-src 'none'; base-uri 'none'"
+                         mime: String = "text/plain", headOnly: Bool = false, scriptHash: String = "",
+                         extensionHost: Bool = false, sensitive: Bool = false) {
+        let gallery = "https://open-vsx.org https://openvsx.eclipsecontent.org"
+        let connections = extensionHost ? "https: wss:" : gallery
+        let policy = "default-src 'none'; script-src 'self' 'unsafe-eval' blob:\(scriptHash); style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data: \(gallery); connect-src 'self' blob: \(connections); worker-src 'self' blob:; frame-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'self'; object-src 'none'; base-uri 'none'"
         let privateHeaders = sensitive ? "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n" : ""
         let header = "HTTP/1.1 \(status)\r\nContent-Length: \(data.count)\r\nContent-Type: \(mime)\r\nConnection: close\r\n\(privateHeaders)X-Content-Type-Options: nosniff\r\nContent-Security-Policy: \(policy)\r\n\r\n"
         let response = Data(header.utf8) + (headOnly ? Data() : data)

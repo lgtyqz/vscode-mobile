@@ -152,6 +152,154 @@ final class CodexTests: XCTestCase {
         XCTAssertTrue(lastInput.contains { $0["call_id"] as? String == "terminal" && $0["output"] as? String == "User denied the command." })
     }
 
+    func testApprovedTerminalCommandUsesActiveProjectAndReturnsExitStatus() async throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let defaultsID = "codex-test-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsID))
+        defer { defaults.removePersistentDomain(forName: defaultsID) }
+        let workspace = Workspace(projects: temp)
+        try await workspace.create("Demo")
+        try await workspace.select("Demo")
+        let command = "npm --version && pwd\nprintf '%s\\n' 'a b $HOME'"
+        let arguments = try JSONSerialization.data(withJSONObject: ["command": command])
+        let client = MockResponses()
+        client.outputs = [
+            [["type": "function_call", "call_id": "linux", "name": "run_terminal",
+              "arguments": String(decoding: arguments, as: UTF8.self)]],
+            []
+        ]
+        var executions: [(String, URL)] = []
+        let session = CodexSession(workspace: workspace, client: client, defaults: defaults, keyProvider: { "test" },
+                                   runTerminal: { command, directory in
+            executions.append((command, directory))
+            return CommandResult(output: "shell output", status: 7)
+        })
+        session.send("Run a command")
+        await waitUntil { session.approval != nil }
+        let request = try XCTUnwrap(session.approval)
+        XCTAssertEqual(request.kind, .terminal)
+        XCTAssertEqual(request.detail, command)
+        session.decide(true, requestID: UUID())
+        XCTAssertEqual(session.approval?.id, request.id)
+        XCTAssertTrue(executions.isEmpty)
+        session.decide(true, requestID: request.id)
+        await waitUntil { !session.busy }
+        XCTAssertEqual(executions.count, 1)
+        XCTAssertEqual(executions.first?.0, command)
+        XCTAssertEqual(executions.first?.1, temp.appendingPathComponent("Demo", isDirectory: true))
+        let input = client.requests.last?["input"] as? [[String: Any]] ?? []
+        XCTAssertTrue(input.contains { $0["call_id"] as? String == "linux" && $0["output"] as? String == "Exit 7\nshell output" })
+    }
+
+    func testConversationsRestoreSeparateHistoryAndContext() async throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let defaultsID = "codex-test-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsID))
+        defer { defaults.removePersistentDomain(forName: defaultsID) }
+        let workspace = Workspace(projects: temp.appendingPathComponent("projects"))
+        let store = CodexConversationStore(directory: temp.appendingPathComponent("sessions"))
+        try await workspace.create("First")
+        try await workspace.create("Second")
+        try await workspace.select("First")
+        try await workspace.write("note.txt", bytes: Data("project file".utf8), create: true, overwrite: false, expected: nil)
+        let client = MockResponses()
+        client.outputs = [[[
+            "type": "message", "role": "assistant",
+            "content": [["type": "output_text", "text": "First reply"]]
+        ]], [], [], []]
+        let session = CodexSession(workspace: workspace, client: client, defaults: defaults,
+                                   conversationStore: store, keyProvider: { "account-a" })
+        session.selectProject("First")
+        await waitUntil { !session.loadingConversations }
+        let first = try XCTUnwrap(session.conversationID)
+        session.updateContext(notes: "First session notes", attachments: ["note.txt"])
+        session.send("First conversation")
+        await waitUntil { !session.busy }
+
+        session.newConversation()
+        let second = try XCTUnwrap(session.conversationID)
+        XCTAssertNotEqual(first, second)
+        XCTAssertTrue(session.entries.isEmpty)
+        XCTAssertTrue(session.attachments.isEmpty)
+        session.send("Second conversation")
+        await waitUntil { !session.busy }
+        let secondInput = try XCTUnwrap(client.requests[1]["input"] as? [[String: Any]])
+        XCTAssertEqual(secondInput.compactMap { $0["content"] as? String }, ["Second conversation"])
+
+        session.selectConversation(first)
+        XCTAssertEqual(session.contextNotes, "First session notes")
+        XCTAssertEqual(session.attachments, ["note.txt"])
+        session.renameConversation(first, title: "Working notes")
+        session.updateContext(notes: "Updated session notes", attachments: ["note.txt"])
+        session.send("Continue it")
+        await waitUntil { !session.busy }
+        let resumedInput = try XCTUnwrap(client.requests[2]["input"] as? [[String: Any]])
+            .compactMap { $0["content"] as? String }.joined(separator: "\n")
+        XCTAssertTrue(resumedInput.contains("Updated session notes"))
+        XCTAssertTrue(resumedInput.contains("First conversation"))
+        XCTAssertTrue(resumedInput.contains("project file"))
+        XCTAssertFalse(resumedInput.contains("First session notes"))
+        XCTAssertFalse(resumedInput.contains("Second conversation"))
+
+        try await workspace.select("Second")
+        session.selectProject("Second")
+        await waitUntil { !session.loadingConversations }
+        XCTAssertTrue(session.entries.isEmpty)
+        XCTAssertTrue(session.contextNotes.isEmpty)
+        try await workspace.select("First")
+        let restarted = CodexSession(workspace: workspace, client: client, defaults: defaults, conversationStore: store,
+                                     keyProvider: { "account-a" })
+        restarted.selectProject("First")
+        await waitUntil { !restarted.loadingConversations }
+        XCTAssertEqual(restarted.conversationID, first)
+        XCTAssertEqual(restarted.conversationTitle, "Working notes")
+        XCTAssertEqual(restarted.contextNotes, "Updated session notes")
+        XCTAssertEqual(restarted.attachments, ["note.txt"])
+        XCTAssertEqual(restarted.entries.filter { $0.kind == .you }.map(\.text), ["First conversation", "Continue it"])
+        XCTAssertEqual(Set(restarted.conversations.map(\.id)), [first, second])
+        restarted.send("After reopening")
+        await waitUntil { !restarted.busy }
+        let reopenedInput = try XCTUnwrap(client.requests[3]["input"] as? [[String: Any]])
+        XCTAssertTrue(reopenedInput.contains { ($0["content"] as? String)?.contains("Continue it") == true })
+        XCTAssertTrue(reopenedInput.contains {
+            ($0["content"] as? [[String: Any]])?.first?["text"] as? String == "First reply"
+        })
+
+        let differentKey = CodexSession(workspace: workspace, defaults: defaults, conversationStore: store,
+                                        keyProvider: { "account-b" })
+        differentKey.selectProject("First")
+        await waitUntil { !differentKey.loadingConversations }
+        XCTAssertTrue(differentKey.entries.isEmpty)
+        XCTAssertTrue(differentKey.contextNotes.isEmpty)
+    }
+
+    func testTurnContinuesPastTwelveToolRounds() async throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let defaultsID = "codex-test-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsID))
+        defer { defaults.removePersistentDomain(forName: defaultsID) }
+        let workspace = Workspace(projects: temp)
+        try await workspace.create("Demo")
+        try await workspace.select("Demo")
+        let client = MockResponses()
+        let rounds = 25
+        client.outputs = (1...rounds).map { round in
+            [["type": "function_call", "call_id": "list-\(round)", "name": "list_files", "arguments": "{}"]]
+        }
+        client.outputs.append([])
+        let session = CodexSession(workspace: workspace, client: client, defaults: defaults, keyProvider: { "test" })
+        session.send("Run multiple workspace checks")
+        await waitUntil { !session.busy }
+        XCTAssertEqual(client.requests.count, rounds + 1)
+        XCTAssertTrue(session.entries.contains { $0.kind == .assistant && $0.text == "Finished." })
+        XCTAssertFalse(session.entries.contains { $0.kind == .error })
+        let input = client.requests.last?["input"] as? [[String: Any]] ?? []
+        XCTAssertEqual(input.filter { $0["type"] as? String == "function_call_output" }.count, rounds)
+    }
+
     func testCancelledApprovalAndErrorUsage() async throws {
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temp) }

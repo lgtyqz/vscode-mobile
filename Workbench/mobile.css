@@ -10,8 +10,79 @@ html, body {
 /* WebKit zooms and pans to small inputs when the software keyboard opens.
    Monaco sets an inline font size on the hidden textarea at the caret. */
 .monaco-editor textarea.inputarea:not(.ime-input),
-.monaco-workbench .quick-input-widget .monaco-inputbox input {
+.monaco-workbench .quick-input-widget .monaco-inputbox input,
+.monaco-workbench .xterm .xterm-helper-textarea {
     font-size: 16px !important;
+}
+
+.monaco-workbench .xterm .xterm-helper-textarea {
+    left: 0;
+}
+
+.monaco-workbench .xterm .xterm-screen {
+    touch-action: pan-x pinch-zoom;
+}
+
+.mobile-terminal-keys {
+    display: none;
+}
+
+@media (any-pointer: coarse) {
+    .monaco-workbench .xterm.mobile-terminal-has-keys {
+        padding-bottom: 44px;
+    }
+
+    .mobile-terminal-keys {
+        position: absolute;
+        inset: auto 0 0;
+        z-index: 32;
+        display: flex;
+        height: 44px;
+        background: var(--vscode-panel-background, #1e1e1e);
+        box-shadow: inset 0 1px var(--vscode-panel-border, #444);
+        user-select: none;
+        -webkit-touch-callout: none;
+    }
+
+    .mobile-terminal-key {
+        flex: 1;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: var(--vscode-foreground, #ccc);
+        font: 600 14px system-ui;
+        white-space: nowrap;
+        cursor: pointer;
+    }
+
+    .mobile-terminal-key:active {
+        background: var(--vscode-toolbar-activeBackground, #444);
+    }
+
+    .mobile-terminal-key:focus-visible {
+        outline: 1px solid var(--vscode-focusBorder, #75baff);
+        outline-offset: -2px;
+    }
+
+    .mobile-terminal-cursor {
+        display: flex;
+        flex: 2;
+        touch-action: none;
+        box-shadow: inset 1px 0 var(--vscode-panel-border, #444);
+    }
+}
+
+/* The textarea backs the keyboard. Monaco's rendered lines own hit testing. */
+.monaco-editor textarea.inputarea {
+    pointer-events: none;
+}
+
+.monaco-editor textarea.inputarea:not(.ime-input) {
+    caret-color: transparent;
+}
+
+.monaco-editor textarea.inputarea:not(.ime-input)::selection {
+    background: transparent;
 }
 
 .monaco-editor .view-lines {
@@ -38,4 +109,56 @@ html, body {
     .monaco-workbench .part.editor .tabs-container .tab {
         min-width: 86px;
     }
+}
+
+.mobile-editor-menu,
+.mobile-editor-handle {
+    position: fixed;
+    z-index: 1000;
+}
+
+.mobile-editor-menu {
+    display: flex;
+    padding: 3px;
+    border: 1px solid #555;
+    border-radius: 9px;
+    background: #252526;
+    box-shadow: 0 3px 12px #0007;
+}
+
+.mobile-editor-menu[hidden] {
+    display: none;
+}
+
+.mobile-editor-menu button {
+    min-height: 44px;
+    padding: 0 10px;
+    border: 0;
+    background: transparent;
+    color: #fff;
+    font-size: 14px;
+}
+
+.mobile-editor-menu button:disabled {
+    color: #aaa;
+}
+
+.mobile-editor-handle {
+    width: 32px;
+    height: 32px;
+    border: 0;
+    padding: 0;
+    background: transparent;
+    transform: translate(-50%, -4px);
+    touch-action: none;
+}
+
+.mobile-editor-handle::before {
+    content: '';
+    display: block;
+    height: 12px;
+    width: 12px;
+    margin: 0 auto auto;
+    border-radius: 50%;
+    background: #75baff;
 }

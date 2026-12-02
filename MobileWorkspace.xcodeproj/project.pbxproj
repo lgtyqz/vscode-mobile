@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		D46FB4BF6C554B47A01D4AD0 /* CodexConversations.swift in Sources */ = {isa = PBXBuildFile; fileRef = D46FB4BF6C554B47A01D4AD1 /* CodexConversations.swift */; };
+		0782CB03D3D44B80253433D2 /* LinuxTerminal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0782CB03D3D44B80253433D3 /* LinuxTerminal.swift */; };
 		147285D3821F315112778D25 /* MobileWorkspaceApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7562328E2E7ECC74025E6CD2 /* MobileWorkspaceApp.swift */; };
 		1F86CDC2DFF95518E583422D /* Codex.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6E520F5E530B501E25900EA /* Codex.swift */; };
 		2C98890FB945EC37F679B08F /* BundleServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB1DE4BFA415E71A6E9629E0 /* BundleServer.swift */; };
@@ -43,6 +45,11 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		D46FB4BF6C554B47A01D4AD1 /* CodexConversations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodexConversations.swift; sourceTree = "<group>"; };
+		0782CB03D3D44B80253433D3 /* LinuxTerminal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinuxTerminal.swift; sourceTree = "<group>"; };
+		0782CB03D3D44B80253433D4 /* LinuxTerminalBridge.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = LinuxTerminalBridge.c; sourceTree = "<group>"; };
+		0782CB03D3D44B80253433D5 /* LinuxTerminalBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = LinuxTerminalBridge.h; sourceTree = "<group>"; };
+		0782CB03D3D44B80253433D6 /* MobileWorkspace-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "MobileWorkspace-Bridging-Header.h"; sourceTree = "<group>"; };
 		16A2EC7287C709CE40BD54EA /* WorkspaceTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceTests.swift; sourceTree = "<group>"; };
 		204778817EF636CDCA97AAD4 /* WorkbenchUITests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkbenchUITests.swift; sourceTree = "<group>"; };
 		2E27739B9EF0CE6FA1C94197 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
@@ -98,8 +105,13 @@
 				4E76A8FB01C8973E0B3E9A6D /* AppModel.swift */,
 				BB1DE4BFA415E71A6E9629E0 /* BundleServer.swift */,
 				D6E520F5E530B501E25900EA /* Codex.swift */,
+				D46FB4BF6C554B47A01D4AD1 /* CodexConversations.swift */,
 				B3166CC0396B8BB07E0B317A /* GitBridge.c */,
 				533F4D9BB43483F3D269CE43 /* GitBridge.h */,
+				0782CB03D3D44B80253433D3 /* LinuxTerminal.swift */,
+				0782CB03D3D44B80253433D4 /* LinuxTerminalBridge.c */,
+				0782CB03D3D44B80253433D5 /* LinuxTerminalBridge.h */,
+				0782CB03D3D44B80253433D6 /* MobileWorkspace-Bridging-Header.h */,
 				7562328E2E7ECC74025E6CD2 /* MobileWorkspaceApp.swift */,
 				FB29AB58362B35424DAF3A48 /* Secrets.swift */,
 				B588A8F7CFCEDF90B30CC414 /* Workspace.swift */,
@@ -310,7 +322,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
-			shellScript = "set -euo pipefail\nassets=\"$SRCROOT/.build/workbench\"\nresources=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\nif [[ -f \"$assets/index.html\" ]]; then\n    mkdir -p \"$resources/Workbench\"\n    rsync -a --delete \"$assets/\" \"$resources/Workbench/\"\nelif [[ \"${ALLOW_MISSING_WORKBENCH:-NO}\" != YES ]]; then\n    echo \"error: Run scripts/build-workbench.sh to build the bundled Code - OSS workbench.\" >&2\n    exit 1\nfi\ncp \"$SRCROOT/.build/libgit2/libgit2-LICENSE.txt\" \"$resources/libgit2-LICENSE.txt\"\n";
+			shellScript = "set -euo pipefail\nassets=\"$SRCROOT/.build/workbench\"\nresources=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\nif [[ -f \"$assets/index.html\" ]]; then\n    mkdir -p \"$resources/Workbench\"\n    rsync -a --delete \"$assets/\" \"$resources/Workbench/\"\nelif [[ \"${ALLOW_MISSING_WORKBENCH:-NO}\" != YES ]]; then\n    echo \"error: Run scripts/build-workbench.sh to build the bundled Code - OSS workbench.\" >&2\n    exit 1\nfi\ncp \"$SRCROOT/.build/libgit2/libgit2-LICENSE.txt\" \"$resources/libgit2-LICENSE.txt\"\nlinuxkit=\"$SRCROOT/.build/ios-linuxkit/resources\"\nif [[ ! -f \"$linuxkit/Alpine-rootfs.tar.gz\" ]]; then\n    echo \"error: Run scripts/build-linuxkit.sh to prepare the Alpine filesystem.\" >&2\n    exit 1\nfi\ncp \"$linuxkit/\"{Alpine-rootfs.tar.gz,ios-linuxkit-LICENSE.md,ios-linuxkit-LICENSE.IOS} \"$resources/\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -337,8 +349,10 @@
 			buildActionMask = 2147483647;
 			files = (
 				CCFE0B774A864426819D9A42 /* AppModel.swift in Sources */,
+				0782CB03D3D44B80253433D2 /* LinuxTerminal.swift in Sources */,
 				2C98890FB945EC37F679B08F /* BundleServer.swift in Sources */,
 				1F86CDC2DFF95518E583422D /* Codex.swift in Sources */,
+				D46FB4BF6C554B47A01D4AD0 /* CodexConversations.swift in Sources */,
 				D5C8EA594F3C8009AB346C6E /* GitBridge.c in Sources */,
 				147285D3821F315112778D25 /* MobileWorkspaceApp.swift in Sources */,
 				9D9386A18AFB3EE85E972A82 /* Secrets.swift in Sources */,
@@ -422,10 +436,13 @@
 				LIBRARY_SEARCH_PATHS = (
 					"$(inherited)",
 					"\"$(SRCROOT)/.build/libgit2/$(PLATFORM_NAME)/install/lib\"",
+					"\"$(SRCROOT)/.build/ios-linuxkit/$(PLATFORM_NAME)\"",
 				);
 				MARKETING_VERSION = 1.0;
+				"MOBILE_LINUXKIT_LDFLAGS[arch=arm64]" = ("-lMobileLinuxKit", "-larchive", "-lsqlite3", "-lresolv");
 				OTHER_LDFLAGS = (
 					"$(inherited)",
+					"$(MOBILE_LINUXKIT_LDFLAGS)",
 					"-lgit2",
 					"-lz",
 					"-liconv",
@@ -434,7 +451,7 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = dev.mobileworkspace.editor;
 				SDKROOT = iphoneos;
-				SWIFT_OBJC_BRIDGING_HEADER = App/Native/GitBridge.h;
+				SWIFT_OBJC_BRIDGING_HEADER = "App/Native/MobileWorkspace-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
@@ -464,10 +481,13 @@
 				LIBRARY_SEARCH_PATHS = (
 					"$(inherited)",
 					"\"$(SRCROOT)/.build/libgit2/$(PLATFORM_NAME)/install/lib\"",
+					"\"$(SRCROOT)/.build/ios-linuxkit/$(PLATFORM_NAME)\"",
 				);
 				MARKETING_VERSION = 1.0;
+				"MOBILE_LINUXKIT_LDFLAGS[arch=arm64]" = ("-lMobileLinuxKit", "-larchive", "-lsqlite3", "-lresolv");
 				OTHER_LDFLAGS = (
 					"$(inherited)",
+					"$(MOBILE_LINUXKIT_LDFLAGS)",
 					"-lgit2",
 					"-lz",
 					"-liconv",
@@ -476,7 +496,7 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = dev.mobileworkspace.editor;
 				SDKROOT = iphoneos;
-				SWIFT_OBJC_BRIDGING_HEADER = App/Native/GitBridge.h;
+				SWIFT_OBJC_BRIDGING_HEADER = "App/Native/MobileWorkspace-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
 				VALIDATE_PRODUCT = YES;
