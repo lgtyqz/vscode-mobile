@@ -8,6 +8,8 @@
 
 /* Begin PBXBuildFile section */
 		D46FB4BF6C554B47A01D4AD0 /* CodexConversations.swift in Sources */ = {isa = PBXBuildFile; fileRef = D46FB4BF6C554B47A01D4AD1 /* CodexConversations.swift */; };
+		D46FB4BF6C554B47A01D4AD2 /* CodexQuota.swift in Sources */ = {isa = PBXBuildFile; fileRef = D46FB4BF6C554B47A01D4AD3 /* CodexQuota.swift */; };
+		D46FB4BF6C554B47A01D4AD4 /* CodexAppServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D46FB4BF6C554B47A01D4AD5 /* CodexAppServer.swift */; };
 		0782CB03D3D44B80253433D2 /* LinuxTerminal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0782CB03D3D44B80253433D3 /* LinuxTerminal.swift */; };
 		147285D3821F315112778D25 /* MobileWorkspaceApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7562328E2E7ECC74025E6CD2 /* MobileWorkspaceApp.swift */; };
 		1F86CDC2DFF95518E583422D /* Codex.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6E520F5E530B501E25900EA /* Codex.swift */; };
@@ -46,6 +48,8 @@
 
 /* Begin PBXFileReference section */
 		D46FB4BF6C554B47A01D4AD1 /* CodexConversations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodexConversations.swift; sourceTree = "<group>"; };
+		D46FB4BF6C554B47A01D4AD3 /* CodexQuota.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodexQuota.swift; sourceTree = "<group>"; };
+		D46FB4BF6C554B47A01D4AD5 /* CodexAppServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodexAppServer.swift; sourceTree = "<group>"; };
 		0782CB03D3D44B80253433D3 /* LinuxTerminal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinuxTerminal.swift; sourceTree = "<group>"; };
 		0782CB03D3D44B80253433D4 /* LinuxTerminalBridge.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = LinuxTerminalBridge.c; sourceTree = "<group>"; };
 		0782CB03D3D44B80253433D5 /* LinuxTerminalBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = LinuxTerminalBridge.h; sourceTree = "<group>"; };
@@ -106,6 +110,8 @@
 				BB1DE4BFA415E71A6E9629E0 /* BundleServer.swift */,
 				D6E520F5E530B501E25900EA /* Codex.swift */,
 				D46FB4BF6C554B47A01D4AD1 /* CodexConversations.swift */,
+				D46FB4BF6C554B47A01D4AD3 /* CodexQuota.swift */,
+				D46FB4BF6C554B47A01D4AD5 /* CodexAppServer.swift */,
 				B3166CC0396B8BB07E0B317A /* GitBridge.c */,
 				533F4D9BB43483F3D269CE43 /* GitBridge.h */,
 				0782CB03D3D44B80253433D3 /* LinuxTerminal.swift */,
@@ -322,7 +328,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
-			shellScript = "set -euo pipefail\nassets=\"$SRCROOT/.build/workbench\"\nresources=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\nif [[ -f \"$assets/index.html\" ]]; then\n    mkdir -p \"$resources/Workbench\"\n    rsync -a --delete \"$assets/\" \"$resources/Workbench/\"\nelif [[ \"${ALLOW_MISSING_WORKBENCH:-NO}\" != YES ]]; then\n    echo \"error: Run scripts/build-workbench.sh to build the bundled Code - OSS workbench.\" >&2\n    exit 1\nfi\ncp \"$SRCROOT/.build/libgit2/libgit2-LICENSE.txt\" \"$resources/libgit2-LICENSE.txt\"\nlinuxkit=\"$SRCROOT/.build/ios-linuxkit/resources\"\nif [[ ! -f \"$linuxkit/Alpine-rootfs.tar.gz\" ]]; then\n    echo \"error: Run scripts/build-linuxkit.sh to prepare the Alpine filesystem.\" >&2\n    exit 1\nfi\ncp \"$linuxkit/\"{Alpine-rootfs.tar.gz,ios-linuxkit-LICENSE.md,ios-linuxkit-LICENSE.IOS} \"$resources/\"\n";
+			shellScript = "set -euo pipefail\nassets=\"$SRCROOT/.build/workbench\"\nresources=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\nif [[ -f \"$assets/index.html\" ]]; then\n    mkdir -p \"$resources/Workbench\"\n    rsync -a --delete \"$assets/\" \"$resources/Workbench/\"\nelif [[ \"${ALLOW_MISSING_WORKBENCH:-NO}\" != YES ]]; then\n    echo \"error: Run scripts/build-workbench.sh to build the bundled Code - OSS workbench.\" >&2\n    exit 1\nfi\ncp \"$SRCROOT/.build/libgit2/libgit2-LICENSE.txt\" \"$resources/libgit2-LICENSE.txt\"\nlinuxkit=\"$SRCROOT/.build/ios-linuxkit/resources\"\nif [[ ! -f \"$linuxkit/Alpine-rootfs.tar.gz\" ]]; then\n    echo \"error: Run scripts/build-linuxkit.sh to prepare the Alpine filesystem.\" >&2\n    exit 1\nfi\ncp \"$linuxkit/\"{Alpine-rootfs.tar.gz,ios-linuxkit-LICENSE.md,ios-linuxkit-LICENSE.IOS} \"$resources/\"\nif [[ ! -x \"$linuxkit/CodexCLI/codex\" ]]; then\n    echo \"error: Run scripts/build-linuxkit.sh to prepare the bundled Codex CLI.\" >&2\n    exit 1\nfi\nmkdir -p \"$resources/CodexCLI\"\nrsync -a --delete \"$linuxkit/CodexCLI/\" \"$resources/CodexCLI/\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -353,6 +359,8 @@
 				2C98890FB945EC37F679B08F /* BundleServer.swift in Sources */,
 				1F86CDC2DFF95518E583422D /* Codex.swift in Sources */,
 				D46FB4BF6C554B47A01D4AD0 /* CodexConversations.swift in Sources */,
+				D46FB4BF6C554B47A01D4AD2 /* CodexQuota.swift in Sources */,
+				D46FB4BF6C554B47A01D4AD4 /* CodexAppServer.swift in Sources */,
 				D5C8EA594F3C8009AB346C6E /* GitBridge.c in Sources */,
 				147285D3821F315112778D25 /* MobileWorkspaceApp.swift in Sources */,
 				9D9386A18AFB3EE85E972A82 /* Secrets.swift in Sources */,

@@ -17,7 +17,7 @@ def replace(path, old, new):
     file.write_text(source.replace(old, new))
 
 
-for name in ("mobileWorkspace.ts", "mobileEditing.ts", "mobileTerminal.ts", "mobileTerminalScroll.ts", "mobileTerminalKeys.ts"):
+for name in ("mobileWorkspace.ts", "mobileEditing.ts", "mobileDefinitions.ts", "mobileTerminal.ts", "mobileTerminalScroll.ts", "mobileTerminalKeys.ts"):
     shutil.copyfile(root / "Workbench" / name, upstream / "src/vs/workbench/browser" / name)
 shutil.copyfile(root / "Workbench/start.ts", upstream / "src/vs/code/browser/workbench/workbench.ts")
 embedder = "src/vs/workbench/services/terminal/common/embedderTerminalService.ts"
@@ -59,6 +59,14 @@ replace(
     "await this.registerIndexedDBFileSystemProviders(environmentService, fileService, logService, loggerService, logsPath);\n"
     "\t\tthis._register(fileService.registerProvider('iphone', this._register(new IPhoneFiles())));",
 )
+replace("src/vs/workbench/browser/web.main.ts",
+        "import { IInstantiationService, ServicesAccessor } from '../../platform/instantiation/common/instantiation.js';",
+        "import { IInstantiationService, ServicesAccessor } from '../../platform/instantiation/common/instantiation.js';\n"
+        "import { IPhoneCommittedFiles } from './mobileWorkspace.js';")
+replace("src/vs/workbench/browser/web.main.ts",
+        "this._register(fileService.registerProvider('iphone', this._register(new IPhoneFiles())));",
+        "this._register(fileService.registerProvider('iphone', this._register(new IPhoneFiles())));\n"
+        "\t\tthis._register(fileService.registerProvider('iphone-head', new IPhoneCommittedFiles()));")
 replace(
     "src/vs/workbench/browser/web.main.ts",
     "const instantiationService = accessor.get(IInstantiationService);",
@@ -68,6 +76,14 @@ replace(
 # Quick input is already onscreen. Focusing it should only open the keyboard.
 replace("src/vs/platform/quickinput/browser/quickInputBox.ts",
         "this.findInput.focus();", "this.findInput.inputBox.inputElement.focus({ preventScroll: true });")
+replace("src/vs/base/browser/ui/inputbox/inputBox.ts",
+        "public focus(): void {\n\t\tthis.input.focus();\n\t}",
+        "public focus(): void {\n\t\tthis.input.focus({ preventScroll: !!this.input.closest('.search-view') });\n\t}")
+definition_gesture = "src/vs/editor/contrib/gotoSymbol/browser/link/clickLinkGesture.ts"
+replace(definition_gesture, "if (platform.isMacintosh) {\n\t\t\treturn new ClickLinkOptions(KeyCode.Meta",
+        "if (platform.isMacintosh || platform.isIOS) {\n\t\t\treturn new ClickLinkOptions(KeyCode.Meta")
+replace(definition_gesture, "if (platform.isMacintosh) {\n\t\treturn new ClickLinkOptions(KeyCode.Alt",
+        "if (platform.isMacintosh || platform.isIOS) {\n\t\treturn new ClickLinkOptions(KeyCode.Alt")
 controller = "src/vs/editor/browser/controller/"
 for name in ("touchSelection.ts", "touchCoordinates.ts"):
     shutil.copyfile(root / "Workbench" / name, upstream / controller / name)

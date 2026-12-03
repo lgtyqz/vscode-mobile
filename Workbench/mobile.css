@@ -10,7 +10,8 @@ html, body {
 /* WebKit zooms and pans to small inputs when the software keyboard opens.
    Monaco sets an inline font size on the hidden textarea at the caret. */
 .monaco-editor textarea.inputarea:not(.ime-input),
-.monaco-workbench .quick-input-widget .monaco-inputbox input,
+.monaco-workbench .quick-input-widget .monaco-inputbox .input,
+.monaco-workbench .search-view .monaco-inputbox :is(.input, .mirror),
 .monaco-workbench .xterm .xterm-helper-textarea {
     font-size: 16px !important;
 }
@@ -119,6 +120,8 @@ html, body {
 
 .mobile-editor-menu {
     display: flex;
+    flex-wrap: wrap;
+    max-width: calc(100vw - 16px);
     padding: 3px;
     border: 1px solid #555;
     border-radius: 9px;

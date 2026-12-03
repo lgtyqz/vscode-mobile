@@ -73,8 +73,45 @@ async function toggleTerminal(): Promise<void> {
 	}
 }
 
-const root = globalThis as typeof globalThis & { mobileCommand?: (action: string, path?: string) => Promise<unknown> };
+interface ReviewFile {
+	label: string;
+	original?: string;
+	modified?: string;
+}
+
+const root = globalThis as typeof globalThis & {
+	mobileCommand?: (action: string, path?: string) => Promise<unknown>;
+	mobileFocusInput?: (search: boolean) => void;
+	mobileReview?: (revision: string | null, files: ReviewFile[], all: boolean) => Promise<unknown>;
+};
+root.mobileReview = (revision, files, all) => {
+	const workingFile = (path: string) => URI.from({ scheme: 'iphone', path });
+	const committedFile = (path: string, query: string) => URI.from({ scheme: 'iphone-head', path, query });
+	const changes = files.map(file => ({
+		label: workingFile(file.label),
+		original: file.original && revision ? committedFile(file.original, revision) : undefined,
+		modified: file.modified ? workingFile(file.modified) : undefined
+	}));
+	if (all) {
+		return commands.executeCommand('_workbench.changes', revision ? 'Working Tree vs HEAD' : 'Working Tree Changes',
+			changes.map(({ label, original, modified }) => [label, original, modified]));
+	}
+	const change = changes[0];
+	if (!change) { return Promise.resolve(); }
+	const empty = committedFile(change.label.path, 'empty');
+	const path = change.label.path.split('/').pop();
+	return commands.executeCommand('_workbench.diff', change.original ?? empty, change.modified ?? empty,
+		`${path} (${revision ? 'HEAD ↔ Working Tree' : 'New File'})`);
+};
 let drawer: string | undefined;
+root.mobileFocusInput = search => {
+	const selector = search ? '.search-view .search-container .monaco-inputbox textarea' :
+		'.quick-input-widget .quick-input-filter .monaco-inputbox input';
+	const input = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector);
+	if (input?.getClientRects().length && !input.disabled) {
+		input.focus({ preventScroll: true });
+	}
+};
 const closeDrawer = () => {
 	drawer = undefined;
 	document.querySelector('.monaco-workbench .part.sidebar')?.classList.remove('mobile-sidebar-open');

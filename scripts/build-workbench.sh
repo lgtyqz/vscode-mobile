@@ -27,7 +27,9 @@ trap 'if [[ -n "${stage:-}" && -d "$stage" ]]; then find "$stage" -depth -delete
 mkdir -p "$stage/out" "$stage/node_modules"
 rsync -a --exclude='*.map' out-vscode-web/ "$stage/out/"
 rsync -a .build/web/extensions/ "$stage/extensions/"
-cp "$root"/Workbench/{index.html,compat.js,mobile.css} "$stage/"
+cp "$root"/Workbench/{index.html,compat.js,mobile.css,definition-worker.js} "$stage/"
+cp node_modules/typescript/lib/typescript.js "$stage/typescript.js"
+cp node_modules/typescript/LICENSE.txt "$stage/typescript-LICENSE.txt"
 if [[ ! -f "$stage/out/nls.messages.js" ]]; then
     printf 'globalThis._VSCODE_NLS_LANGUAGE = "en";\n' > "$stage/out/nls.messages.js"
 fi

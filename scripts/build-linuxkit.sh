@@ -77,3 +77,32 @@ mkdir -p "$build/resources"
 cp "$build/$alpine" "$build/resources/Alpine-rootfs.tar.gz"
 cp "$src/LICENSE.md" "$build/resources/ios-linuxkit-LICENSE.md"
 cp "$src/LICENSE.IOS" "$build/resources/ios-linuxkit-LICENSE.IOS"
+
+codex_release=rust-v0.173.0
+codex_asset=codex-aarch64-unknown-linux-musl
+codex_archive="$build/$codex_asset.tar.gz"
+codex_digest=a85c2cbc13783d191e1828c2474e86099a6d9350dddff42aa5fd88b6d07c39cc
+codex_resources="$build/resources/CodexCLI"
+if [[ ! -f "$codex_archive" ]]; then
+    curl -fL --retry 2 -o "$codex_archive.download" \
+        "https://github.com/openai/codex/releases/download/$codex_release/$codex_asset.tar.gz"
+    mv "$codex_archive.download" "$codex_archive"
+fi
+actual="$(shasum -a 256 "$codex_archive" | awk '{print $1}')"
+[[ "$actual" == "$codex_digest" ]] || { echo "Codex CLI archive checksum mismatch." >&2; exit 1; }
+mkdir -p "$codex_resources"
+if [[ ! -x "$codex_resources/codex" || ! -f "$codex_resources/version" ||
+      "$(cat "$codex_resources/version")" != "$codex_release" || "$codex_archive" -nt "$codex_resources/codex" ]]; then
+    tar -xOzf "$codex_archive" "$codex_asset" > "$codex_resources/codex.tmp"
+    chmod 755 "$codex_resources/codex.tmp"
+    mv "$codex_resources/codex.tmp" "$codex_resources/codex"
+    printf '%s\n' "$codex_release" > "$codex_resources/version"
+fi
+for notice in LICENSE NOTICE; do
+    license="$build/codex-$codex_release-$notice"
+    if [[ ! -f "$license" ]]; then
+        curl -fL --retry 2 -o "$license.download" "https://raw.githubusercontent.com/openai/codex/$codex_release/$notice"
+        mv "$license.download" "$license"
+    fi
+    cp "$license" "$codex_resources/$notice.txt"
+done

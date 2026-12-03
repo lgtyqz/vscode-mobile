@@ -6,13 +6,23 @@ import XCTest
 private final class MockResponses: ResponsesClient {
     var requests: [[String: Any]] = []
     var outputs: [[[String: Any]]] = []
+    var headers: [[String: String]] = []
+    var failureCode: String?
     var error: Error?
 
-    func stream(_ requestBody: [String: Any], key: String, onText: (String) -> Void) async throws -> [String: Any] {
+    func stream(_ requestBody: [String: Any], key: String, onResponse: (HTTPURLResponse) -> Void,
+                onText: (String) -> Void) async throws -> [String: Any] {
         requests.append(requestBody)
+        if !headers.isEmpty, let response = HTTPURLResponse(url: URL(string: "https://api.openai.com/v1/responses")!,
+            statusCode: 200, httpVersion: nil, headerFields: headers.removeFirst()) {
+            onResponse(response)
+        }
         if let error { throw error }
         guard !outputs.isEmpty else { throw WorkspaceError("Missing test response.") }
         let output = outputs.removeFirst()
+        if let failureCode {
+            return ["status": "failed", "error": ["code": failureCode], "output": output]
+        }
         if output.isEmpty { onText("Finished.") }
         return [
             "id": "response-\(requests.count)", "status": "completed", "output": output,
@@ -25,6 +35,121 @@ private final class MockResponses: ResponsesClient {
 
 @MainActor
 final class CodexTests: XCTestCase {
+    func testDeviceSignInUsesSavedAccountWhenCompletionNotificationIsDelayed() async throws {
+        var events: [CodexRPC.Object] = [["method": "account/login/completed",
+                                         "params": ["loginId": "different-attempt", "success": true]]]
+        var accountReads = 0
+        let account = try await CodexQuotaClient.waitForDeviceSignIn(loginID: "current-attempt", nextEvent: { _ in
+            events.isEmpty ? nil : events.removeFirst()
+        }, readAccount: {
+            accountReads += 1
+            return CodexQuotaClient.Account(account: .init(type: "chatgpt", email: "fixture@example.invalid"))
+        })
+        XCTAssertEqual(accountReads, 1)
+        XCTAssertEqual(account.account?.type, "chatgpt")
+    }
+
+    func testBundledAppServerLoadsCodexPanelCatalog() async throws {
+        #if arch(arm64)
+        let project = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: project) }
+
+        let catalog = try await CodexCLICatalog.load(in: project, apiKey: nil, includeSkills: true)
+        XCTAssertFalse(catalog.models.isEmpty)
+        #else
+        throw XCTSkip("The bundled Linux runtime requires ARM64.")
+        #endif
+    }
+
+    func testOnDeviceQuotaStreamParsesSplitMessages() throws {
+        var buffer = CodexRPCBuffer()
+        try buffer.append(Data(#"{"verificationUrl":"https://auth.openai"#.utf8))
+        XCTAssertNil(buffer.nextLine())
+        try buffer.append(Data((#".com/codex/device","userCode":"TEST-1234"}"# + "\n{}\n").utf8))
+        let code = try JSONDecoder().decode(CodexDeviceCode.self, from: XCTUnwrap(buffer.nextLine()))
+        XCTAssertEqual(code.userCode, "TEST-1234")
+        XCTAssertTrue(code.isOpenAISignIn)
+        let untrusted = CodexDeviceCode(verificationUrl: try XCTUnwrap(URL(string: "https://example.com/codex/device")), userCode: "INVALID")
+        XCTAssertFalse(untrusted.isOpenAISignIn)
+        XCTAssertEqual(buffer.nextLine(), Data("{}".utf8))
+        XCTAssertNil(buffer.nextLine())
+    }
+
+    func testRateLimitSnapshotUpdatesAfterEachTurnAndExpires() async throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let defaultsID = "codex-test-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsID))
+        defer {
+            try? FileManager.default.removeItem(at: temp)
+            defaults.removePersistentDomain(forName: defaultsID)
+        }
+        let workspace = Workspace(projects: temp)
+        try await workspace.create("Demo")
+        try await workspace.select("Demo")
+        let client = MockResponses()
+        client.outputs = [[], [], []]
+        client.headers = [
+            ["X-RateLimit-Remaining-Requests": "59", "x-ratelimit-limit-requests": "60",
+             "x-ratelimit-reset-requests": "1m5.5s", "x-ratelimit-remaining-project-tokens": "57000"],
+            ["x-ratelimit-remaining-requests": "58", "x-ratelimit-reset-requests": "30s"],
+            [:]
+        ]
+        let session = CodexSession(workspace: workspace, client: client, defaults: defaults, keyProvider: { "test" })
+        session.model = .sol
+        session.send("First")
+        await waitUntil { !session.busy }
+        let first = try XCTUnwrap(session.apiRateLimits[.sol])
+        XCTAssertEqual(first.windows.map(\.remaining), [59, 57_000])
+        XCTAssertEqual(first.windows.first?.limit, 60)
+        XCTAssertEqual(first.windows.first?.remainingFraction, 59.0 / 60.0)
+        XCTAssertNil(first.windows.last?.remainingFraction)
+        XCTAssertEqual(first.windows.first?.resetsAt?.timeIntervalSince(first.reportedAt), 65.5)
+        XCTAssertEqual(first.currentWindows(at: first.reportedAt.addingTimeInterval(66)).map(\.kind), [.projectTokens])
+
+        session.send("Second")
+        await waitUntil { !session.busy }
+        XCTAssertEqual(session.apiRateLimits[.sol]?.windows.map(\.remaining), [58])
+        XCTAssertNil(session.apiRateLimits[.astra])
+
+        session.send("Third")
+        await waitUntil { !session.busy }
+        XCTAssertNil(session.apiRateLimits[.sol])
+    }
+
+    func testChatGPTUsageStatusTracksStreamedLimitAndRecovery() async throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let defaultsID = "codex-test-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsID))
+        defer {
+            try? FileManager.default.removeItem(at: temp)
+            defaults.removePersistentDomain(forName: defaultsID)
+        }
+        let workspace = Workspace(projects: temp)
+        try await workspace.create("Demo")
+        try await workspace.select("Demo")
+        let tokens = ChatGPTTokens(accessToken: "fixture", refreshToken: nil, idToken: nil,
+                                  scope: "chatgpt.tokens.use.direct resource.invoke",
+                                  expiry: Date().addingTimeInterval(600))
+        let profile = ChatGPTProfile(clientID: "fixture", subject: "fixture", email: nil, tokens: tokens)
+        let client = MockResponses()
+        client.outputs = [[], []]
+        client.failureCode = "subscription_sharing_usage_limit_exceeded"
+        let session = CodexSession(workspace: workspace, client: client, defaults: defaults,
+                                   chatGPTAccount: profile, keyProvider: { nil })
+        session.chatGPTModel = "fixture-model"
+        session.send("First")
+        await waitUntil { !session.busy }
+        XCTAssertEqual(session.chatGPTUsageStatus, .limitReached)
+        XCTAssertEqual(session.entries.last?.text, ChatGPTUsageStatus.limitReached.message)
+
+        client.failureCode = nil
+        session.send("Second")
+        await waitUntil { !session.busy }
+        XCTAssertNil(session.chatGPTUsageStatus)
+        XCTAssertEqual(client.requests.count, 2)
+    }
+
     func testOAuthCallbackMustMatchStateAndRegistration() throws {
         let redirect = URL(string: "http://127.0.0.1:38857/auth/callback")!
         let host = "urn:uuid:00000000-0000-4000-8000-000000000000"
@@ -150,6 +275,9 @@ final class CodexTests: XCTestCase {
         XCTAssertTrue(lastInput.contains { $0["call_id"] as? String == "read" && $0["output"] as? String == "hello" })
         XCTAssertTrue(lastInput.contains { $0["type"] as? String == "mcp_approval_response" && $0["approve"] as? Bool == true })
         XCTAssertTrue(lastInput.contains { $0["call_id"] as? String == "terminal" && $0["output"] as? String == "User denied the command." })
+        let details = session.entries.compactMap(\.toolDetail)
+        XCTAssertTrue(details.contains { $0.contains("\"path\":\"hello.txt\"") && $0.contains("Output\nhello") })
+        XCTAssertTrue(details.contains { $0.contains("touch denied.txt") && $0.contains("User denied the command.") })
     }
 
     func testApprovedTerminalCommandUsesActiveProjectAndReturnsExitStatus() async throws {

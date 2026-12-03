@@ -3,6 +3,50 @@ import XCTest
 @testable import MobileWorkspace
 
 final class WorkspaceTests: XCTestCase {
+    func testWorkingTreeReviewUsesCommittedBaseAndSavedContents() async throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let workspace = Workspace(projects: temp)
+        try await workspace.create("Review")
+        try await workspace.select("Review")
+        for args in [["init"], ["config", "user.name", "Example"], ["config", "user.email", "dev@example.test"]] {
+            let result = try await workspace.git(args)
+            XCTAssertEqual(result.status, 0, result.output)
+        }
+        func write(_ path: String, _ text: String) async throws {
+            try await workspace.write(path, bytes: Data(text.utf8), create: true, overwrite: true, expected: nil)
+        }
+        try await write("example.ts", "const value = 'base';\n")
+        try await write("deleted.ts", "let removed = true;\n")
+        try await write("renamed from.ts", "export function example() { return 42; }\n")
+        try await write(".gitignore", "ignored.tmp\n")
+        let unborn = try await workspace.workingTreeReview()
+        XCTAssertNil(unborn.revision)
+        XCTAssertTrue(unborn.changes.allSatisfy { $0.status == "A" && $0.original == nil })
+        for args in [["add", "-A"], ["commit", "-m", "Base"]] {
+            let result = try await workspace.git(args)
+            XCTAssertEqual(result.status, 0, result.output)
+        }
+        try await write("example.ts", "const value = 'staged';\n")
+        _ = try await workspace.git(["add", "--", "example.ts"])
+        try await write("example.ts", "const value = 'working';\n")
+        try await workspace.delete("deleted.ts", recursive: false)
+        try await workspace.move("renamed from.ts", to: "renamed to.ts", overwrite: false)
+        try await write("new with spaces.ts", "export const newFile = true;\n")
+        try await write("ignored.tmp", "ignored\n")
+
+        let review = try await workspace.workingTreeReview()
+        let changes = Dictionary(uniqueKeysWithValues: review.changes.map { ($0.path, $0) })
+        XCTAssertEqual(changes.mapValues(\.status), ["example.ts": "M", "deleted.ts": "D", "renamed to.ts": "R", "new with spaces.ts": "A"])
+        XCTAssertEqual(changes["renamed to.ts"]?.original, "renamed from.ts")
+        let revision = try XCTUnwrap(review.revision)
+        let base = try await workspace.committedFile("example.ts", revision: revision)
+        XCTAssertEqual(String(decoding: base.data, as: UTF8.self), "const value = 'base';\n")
+        try await write("example.ts", "const value = 'base';\n")
+        let reverted = try await workspace.workingTreeReview()
+        XCTAssertFalse(reverted.changes.contains { $0.path == "example.ts" })
+    }
+
     func testLocalGitAndRestart() async throws {
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temp) }

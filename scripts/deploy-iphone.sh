@@ -53,6 +53,12 @@ fi
 
 if [[ ! -f .build/libgit2/iphoneos/install/lib/libgit2.a ]]; then ./scripts/build-libgit2.sh; fi
 if [[ ! -f .build/workbench/out/vs/code/browser/workbench/workbench.js ]]; then ./scripts/build-workbench.sh; fi
+linuxkit=.build/ios-linuxkit/iphoneos/libMobileLinuxKit.a
+if [[ ! -f "$linuxkit" || ! -s .build/ios-linuxkit/resources/CodexCLI/codex ||
+      App/Native/LinuxTerminalBridge.c -nt "$linuxkit" || App/Native/LinuxTerminalBridge.h -nt "$linuxkit" ||
+      scripts/build-linuxkit.sh -nt "$linuxkit" || scripts/prepare-linuxkit.py -nt "$linuxkit" ]]; then
+    ./scripts/build-linuxkit.sh iphoneos
+fi
 
 derived="$PWD/.build/DeviceBuild"
 xcodebuild -project MobileWorkspace.xcodeproj -scheme MobileWorkspace -configuration Debug \
@@ -61,6 +67,7 @@ xcodebuild -project MobileWorkspace.xcodeproj -scheme MobileWorkspace -configura
     "DEVELOPMENT_TEAM=$team" "PRODUCT_BUNDLE_IDENTIFIER=$bundle" build
 app="$derived/Build/Products/Debug-iphoneos/MobileWorkspace.app"
 [[ -x "$app/MobileWorkspace" ]] || die "The built app bundle is missing: $app"
+[[ -s "$app/CodexCLI/codex" ]] || die "The built app bundle is missing CodexCLI/codex: $app"
 require_usb
 if [[ "$major" -eq 16 ]]; then
     ios-deploy --id "$device" --no-wifi --bundle "$app" --justlaunch

@@ -131,6 +131,51 @@ static int diff(git_repository *repo, int staged, const char *path, FILE *out) {
     return rc;
 }
 
+static void review_path(FILE *out, const git_diff_file *file) {
+    if (!file->mode) return;
+    for (const unsigned char *byte = (const unsigned char *)file->path; *byte; byte++)
+        fprintf(out, "%02x", (unsigned int)*byte);
+}
+
+static int reviewable_mode(uint16_t mode) {
+    return !mode || mode == GIT_FILEMODE_BLOB || mode == GIT_FILEMODE_BLOB_EXECUTABLE;
+}
+
+static int review(git_repository *repo, FILE *out) {
+    git_object *head = NULL;
+    git_tree *tree = NULL;
+    git_diff *changes = NULL;
+    git_diff_options options = GIT_DIFF_OPTIONS_INIT;
+    options.flags = GIT_DIFF_INCLUDE_UNTRACKED | GIT_DIFF_RECURSE_UNTRACKED_DIRS | GIT_DIFF_INCLUDE_TYPECHANGE;
+    int rc = git_revparse_single(&head, repo, "HEAD^{commit}");
+    if (!rc) rc = git_commit_tree(&tree, (git_commit *)head);
+    else if (git_repository_head_unborn(repo) == 1) rc = 0;
+    if (!rc) rc = git_diff_tree_to_workdir(&changes, repo, tree, &options);
+    if (!rc && head) {
+        git_diff_find_options find = GIT_DIFF_FIND_OPTIONS_INIT;
+        find.flags = GIT_DIFF_FIND_RENAMES | GIT_DIFF_FIND_FOR_UNTRACKED;
+        find.rename_limit = 200;
+        rc = git_diff_find_similar(changes, &find);
+    }
+    if (!rc) {
+        char revision[GIT_OID_HEXSZ + 1];
+        fprintf(out, "%s\n", head ? git_oid_tostr(revision, sizeof(revision), git_object_id(head)) : "-");
+        for (size_t i = 0; i < git_diff_num_deltas(changes); i++) {
+            const git_diff_delta *delta = git_diff_get_delta(changes, i);
+            char status = delta->status == GIT_DELTA_UNTRACKED ? 'A' : git_diff_status_char(delta->status);
+            fprintf(out, "%c\t%d\t", status, reviewable_mode(delta->old_file.mode) && reviewable_mode(delta->new_file.mode));
+            if (status != 'A') review_path(out, &delta->old_file);
+            fputc('\t', out);
+            if (status != 'D') review_path(out, &delta->new_file);
+            fputc('\n', out);
+        }
+    }
+    git_diff_free(changes);
+    git_tree_free(tree);
+    git_object_free(head);
+    return rc;
+}
+
 static int add(git_repository *repo, int count, const char *const *paths) {
     git_index *index = NULL;
     int rc = git_repository_index(&index, repo);
@@ -371,6 +416,8 @@ static int run(const char *root, int argc, const char *const *argv,
 
     if (!strcmp(cmd, "status") && (argc == 1 || (argc == 2 && !strcmp(argv[1], "--short")))) {
         rc = status(repo, out, 0);
+    } else if (!strcmp(cmd, "review") && argc == 1) {
+        rc = review(repo, out);
     } else if (!strcmp(cmd, "diff")) {
         int staged = argc > 1 && (!strcmp(argv[1], "--staged") || !strcmp(argv[1], "--cached"));
         int offset = staged ? 2 : 1;
@@ -468,4 +515,44 @@ int workspace_git(const char *root, int argc, const char *const *argv,
 
 void workspace_git_free(char *output) {
     free(output);
+}
+
+int workspace_git_blob(const char *root, const char *revision, const char *path,
+                       size_t limit, size_t *size, char **bytes) {
+    git_libgit2_init();
+    git_repository *repo = open_workspace(root);
+    git_commit *commit = NULL;
+    git_tree *tree = NULL;
+    git_tree_entry *entry = NULL;
+    git_odb *odb = NULL;
+    git_blob *blob = NULL;
+    git_oid id;
+    *size = 0;
+    if (bytes) *bytes = NULL;
+    int rc = repo ? git_oid_fromstr(&id, revision) : GIT_ENOTFOUND;
+    if (!rc) rc = git_commit_lookup(&commit, repo, &id);
+    if (!rc) rc = git_commit_tree(&tree, commit);
+    if (!rc) rc = git_tree_entry_bypath(&entry, tree, path);
+    if (!rc && !reviewable_mode(git_tree_entry_filemode(entry))) rc = GIT_ENOTFOUND;
+    if (!rc) rc = git_repository_odb(&odb, repo);
+    git_object_t type;
+    if (!rc) rc = git_odb_read_header(size, &type, odb, git_tree_entry_id(entry));
+    if (!rc && type != GIT_OBJECT_BLOB) rc = GIT_ENOTFOUND;
+    if (!rc && *size > limit) rc = GIT_EBUFS;
+    if (!rc && bytes && *size) {
+        rc = git_blob_lookup(&blob, repo, git_tree_entry_id(entry));
+        if (!rc) {
+            *bytes = malloc(*size);
+            if (*bytes) memcpy(*bytes, git_blob_rawcontent(blob), *size);
+            else rc = GIT_ERROR;
+        }
+    }
+    git_blob_free(blob);
+    git_odb_free(odb);
+    git_tree_entry_free(entry);
+    git_tree_free(tree);
+    git_commit_free(commit);
+    git_repository_free(repo);
+    git_libgit2_shutdown();
+    return rc;
 }

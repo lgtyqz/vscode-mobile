@@ -40,17 +40,23 @@ static size_t output_count;
 static bool output_overflow;
 static uint64_t next_owner;
 static uint64_t terminal_owner;
-static uint64_t command_owner;
-static int command_pipe = -1;
-static pid_t_ command_pid;
-static int command_exit = -1;
+struct guest_command {
+    uint64_t owner;
+    int output;
+    int input;
+    pid_t_ pid;
+    int exit_code;
+};
+static struct guest_command shell_command = { .output = -1, .input = -1, .exit_code = -1 };
+static struct guest_command codex_server = { .output = -1, .input = -1, .exit_code = -1 };
+static bool mounted_codex;
 
 extern int do_wait(int idtype, pid_t_ id, struct siginfo_ *info, struct rusage_ *usage, int options);
 enum { wait_all_children = 0, wait_nohang = 1, wait_exited = 4 };
 static const char *workspace_path = "/workspace";
 static const char shell_environment[] =
     "TERM=xterm-256color\0HOME=/root\0PWD=/workspace\0LANG=C.UTF-8\0"
-    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\0"
+    "PATH=/opt/mobile-workspace:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\0"
     "PYTHONMALLOC=malloc\0";
 
 int mw_linux_import(const char *archive, const char *destination, char *error, size_t error_size) {
@@ -87,8 +93,10 @@ static void record_exit(struct task *task, int status) {
     pthread_mutex_lock(&output_lock);
     if (task->tgid == terminal_pid)
         terminal_exit = exit_code;
-    if (task->tgid == command_pid)
-        command_exit = exit_code;
+    if (task->tgid == shell_command.pid)
+        shell_command.exit_code = exit_code;
+    if (task->tgid == codex_server.pid)
+        codex_server.exit_code = exit_code;
     pthread_mutex_unlock(&output_lock);
 }
 
@@ -121,9 +129,9 @@ static void configure_dns(void) {
     fd_close(file);
 }
 
-static int mount_filesystem(const struct fs_ops *fs, const char *source, const char *point) {
+static int mount_filesystem(const struct fs_ops *fs, const char *source, const char *point, int flags) {
     lock(&mounts_lock);
-    int result = do_mount(fs, source, point, "", 0);
+    int result = do_mount(fs, source, point, "", flags);
     unlock(&mounts_lock);
     return result;
 }
@@ -160,10 +168,10 @@ static int boot_guest(const char *root_data, const char *socket_prefix) {
     result = generic_mkdirat(AT_PWD, workspace_path, 0755);
     if (result < 0 && result != _EEXIST)
         return result;
-    result = mount_filesystem(&procfs, "proc", "/proc");
+    result = mount_filesystem(&procfs, "proc", "/proc", 0);
     if (result < 0)
         return result;
-    result = mount_filesystem(&devptsfs, "devpts", "/dev/pts");
+    result = mount_filesystem(&devptsfs, "devpts", "/dev/pts", 0);
     if (result < 0)
         return result;
     exit_hook = record_exit;
@@ -260,12 +268,12 @@ static int prepare_guest(const char *root_data, const char *project, const char 
     current = guest_init;
     if (boot_result < 0)
         return boot_result;
-    if ((terminal != NULL || command_pipe >= 0) &&
+    if ((terminal != NULL || shell_command.output >= 0 || codex_server.output >= 0) &&
             mounted_project && strcmp(mounted_project, project) == 0) {
         reap_guest_processes();
         return 0;
     }
-    if (terminal != NULL || command_pipe >= 0)
+    if (terminal != NULL || shell_command.output >= 0 || codex_server.output >= 0)
         return _EBUSY;
     for (int i = 0; !reap_guest_processes(); i++) {
         if (i == 75)
@@ -285,7 +293,7 @@ static int prepare_guest(const char *root_data, const char *project, const char 
     char *path = strdup(project);
     if (path == NULL)
         return _ENOMEM;
-    int result = mount_filesystem(&realfs, path, workspace_path);
+    int result = mount_filesystem(&realfs, path, workspace_path, 0);
     if (result < 0) {
         free(path);
         return result;
@@ -295,11 +303,62 @@ static int prepare_guest(const char *root_data, const char *project, const char 
     return 0;
 }
 
+static int codex_bundle_mount(struct mount *mount) { return realfs.mount(mount); }
+
+static struct fd *codex_bundle_open(struct mount *mount, const char *path, int flags, int mode) {
+    if ((flags & O_ACCMODE_) != O_RDONLY_ || (flags & (O_CREAT_ | O_TRUNC_)))
+        return ERR_PTR(_EROFS);
+    return realfs_open(mount, path, flags, mode);
+}
+
+static int codex_bundle_stat(struct mount *mount, const char *path, struct statbuf *info) {
+    int result = realfs_stat(mount, path, info);
+    // The shipped Linux ELF is a data resource to iOS. Give only that file
+    // execute permission in the guest, independent of installed bundle modes.
+    if (result == 0 && strcmp(path, "/codex") == 0 && S_ISREG(info->mode))
+        info->mode |= 0111;
+    return result;
+}
+
+static int codex_bundle_fstat(struct fd *fd, struct statbuf *info) {
+    int result = realfs_fstat(fd, info);
+    struct statbuf binary;
+    if (result == 0 && S_ISREG(info->mode) && realfs_stat(fd->mount, "/codex", &binary) == 0 &&
+            S_ISREG(binary.mode) && info->dev == binary.dev && info->inode == binary.inode)
+        info->mode |= 0111;
+    return result;
+}
+
+static const struct fs_ops codex_bundle_fs = {
+    .name = "codex-bundle",
+    .mount = codex_bundle_mount,
+    .statfs = realfs_statfs,
+    .open = codex_bundle_open,
+    .close = realfs_close,
+    .stat = codex_bundle_stat,
+    .fstat = codex_bundle_fstat,
+    .readlink = realfs_readlink,
+    .getpath = realfs_getpath,
+};
+
+static int mount_codex_resources(const char *resources) {
+    if (mounted_codex || resources == NULL)
+        return 0;
+    const char *point = "/opt/mobile-workspace";
+    int result = generic_mkdirat(AT_PWD, point, 0755);
+    if (result == 0 || result == _EEXIST)
+        result = mount_filesystem(&codex_bundle_fs, resources, point, MS_READONLY_);
+    mounted_codex = result == 0;
+    return result;
+}
+
 int mw_linux_start(const char *root_data, const char *project, const char *socket_prefix,
-                   uint16_t columns, uint16_t rows) {
+                   const char *codex_resources, uint16_t columns, uint16_t rows) {
     if (terminal != NULL)
         return _EBUSY;
     int result = prepare_guest(root_data, project, socket_prefix);
+    if (result == 0)
+        result = mount_codex_resources(codex_resources);
     if (result == 0)
         result = start_shell(columns, rows);
     current = NULL;
@@ -363,12 +422,29 @@ void mw_linux_close(void) {
     stop_session(terminal_owner);
 }
 
-static int start_command(const char *command) {
+static struct fd *command_fd(int *host_fd, int flags) {
+    struct fd *file = adhoc_fd_create(&realfs_fdops);
+    if (file) {
+        file->real_fd = *host_fd;
+        *host_fd = -1;
+        file->stat.mode = S_IFIFO | 0600;
+        file->flags = flags;
+    }
+    return file;
+}
+
+static int start_command(struct guest_command *state, const char *command, bool piped_input) {
     int ends[2];
+    int input_ends[2] = { -1, -1 };
     if (pipe(ends) == -1)
         return errno_map();
     int result;
     if (fcntl(ends[0], F_SETFL, O_NONBLOCK) == -1) {
+        result = errno_map();
+        goto close_pipe;
+    }
+    if (piped_input && (pipe(input_ends) == -1 || fcntl(input_ends[1], F_SETFL, O_NONBLOCK) == -1 ||
+                        fcntl(input_ends[1], F_SETNOSIGPIPE, 1) == -1)) {
         result = errno_map();
         goto close_pipe;
     }
@@ -377,21 +453,17 @@ static int start_command(const char *command) {
         goto close_pipe;
     struct task *shell = current;
     shell->mobile_shell_owner = ++next_owner;
-    struct fd *input = generic_open("/dev/null", O_RDONLY_, 0);
-    if (IS_ERR(input)) {
-        result = PTR_ERR(input);
+    struct fd *input = piped_input ? command_fd(&input_ends[0], O_RDONLY_) : generic_open("/dev/null", O_RDONLY_, 0);
+    if (!input || IS_ERR(input)) {
+        result = input ? PTR_ERR(input) : _ENOMEM;
         goto discard;
     }
     shell->files->files[0] = input;
-    struct fd *output = adhoc_fd_create(&realfs_fdops);
+    struct fd *output = command_fd(&ends[1], O_WRONLY_);
     if (output == NULL) {
         result = _ENOMEM;
         goto discard;
     }
-    output->real_fd = ends[1];
-    ends[1] = -1;
-    output->stat.mode = S_IFIFO | 0600;
-    output->flags = O_WRONLY_;
     shell->files->files[1] = output;
     shell->files->files[2] = fd_retain(output);
 
@@ -410,17 +482,18 @@ static int start_command(const char *command) {
         goto discard;
 
     pthread_mutex_lock(&output_lock);
-    command_pid = shell->pid;
-    command_exit = -1;
+    state->pid = shell->pid;
+    state->exit_code = -1;
     pthread_mutex_unlock(&output_lock);
-    command_owner = shell->mobile_shell_owner;
+    state->owner = shell->mobile_shell_owner;
     result = task_start(shell);
     if (result == 0) {
-        command_pipe = ends[0];
+        state->output = ends[0];
+        state->input = input_ends[1];
         return result;
     }
     pthread_mutex_lock(&output_lock);
-    command_pid = 0;
+    state->pid = 0;
     pthread_mutex_unlock(&output_lock);
 discard:
     task_discard_unstarted(shell);
@@ -428,40 +501,89 @@ close_pipe:
     close(ends[0]);
     if (ends[1] != -1)
         close(ends[1]);
+    if (input_ends[0] != -1)
+        close(input_ends[0]);
+    if (input_ends[1] != -1)
+        close(input_ends[1]);
     return result;
 }
 
 int mw_linux_command_start(const char *root_data, const char *project, const char *socket_prefix,
                            const char *command) {
-    if (command_pipe >= 0)
+    if (shell_command.output >= 0)
         return _EBUSY;
     int result = prepare_guest(root_data, project, socket_prefix);
     if (result == 0)
-        result = start_command(command);
+        result = start_command(&shell_command, command, false);
     current = NULL;
     return result;
 }
 
-int mw_linux_command_read(uint8_t *bytes, size_t capacity, int *exit_code) {
-    if (command_pipe < 0)
+int mw_linux_codex_start(const char *root_data, const char *project, const char *socket_prefix,
+                         const char *codex_resources, int api_key) {
+    if (codex_server.output >= 0)
+        return _EBUSY;
+    int result = prepare_guest(root_data, project, socket_prefix);
+    if (result == 0)
+        result = mount_codex_resources(codex_resources);
+    if (result == 0) {
+        // Keep the usage connection in the same home across app upgrades.
+        const char *home = api_key ? "/root/.mobile-workspace-codex-api" : "/root/.mobile-workspace-codex-usage";
+        const char *store = api_key ? "ephemeral" : "file";
+        char command[512];
+        snprintf(command, sizeof(command), "set -e; cd /root; umask 077; export CODEX_HOME=%s; "
+                 "mkdir -p \"$CODEX_HOME\"; exec /opt/mobile-workspace/codex app-server "
+                 "--listen stdio:// -c 'cli_auth_credentials_store=\"%s\"'", home, store);
+        result = start_command(&codex_server, command, true);
+    }
+    current = NULL;
+    return result;
+}
+
+int mw_linux_codex_write(const uint8_t *bytes, size_t count) {
+    if (codex_server.input < 0)
+        return _EBADF;
+    ssize_t written = write(codex_server.input, bytes, count);
+    if (written < 0)
+        return errno == EAGAIN || errno == EINTR ? 0 : errno_map();
+    return (int)written;
+}
+
+static int read_command(struct guest_command *state, uint8_t *bytes, size_t capacity, int *exit_code) {
+    if (state->output < 0)
         return _EBADF;
     pthread_mutex_lock(&output_lock);
-    int status = command_exit;
+    int status = state->exit_code;
     pthread_mutex_unlock(&output_lock);
-    ssize_t count = read(command_pipe, bytes, capacity);
+    ssize_t count = read(state->output, bytes, capacity);
     if (count < 0 && errno != EAGAIN && errno != EINTR)
         return errno_map();
     *exit_code = (count >= 0 || errno == EAGAIN) && count < (ssize_t)capacity ? status : -1;
     return count < 0 ? 0 : (int)count;
 }
 
-void mw_linux_command_close(void) {
-    if (command_pipe < 0)
+static void close_command(struct guest_command *state) {
+    if (state->output < 0)
         return;
     pthread_mutex_lock(&output_lock);
-    command_pid = 0;
+    state->pid = 0;
     pthread_mutex_unlock(&output_lock);
-    close(command_pipe);
-    command_pipe = -1;
-    stop_session(command_owner);
+    close(state->output);
+    state->output = -1;
+    if (state->input >= 0) {
+        close(state->input);
+        state->input = -1;
+    }
+    stop_session(state->owner);
 }
+
+int mw_linux_command_read(uint8_t *bytes, size_t capacity, int *exit_code) {
+    return read_command(&shell_command, bytes, capacity, exit_code);
+}
+
+int mw_linux_codex_read(uint8_t *bytes, size_t capacity, int *exit_code) {
+    return read_command(&codex_server, bytes, capacity, exit_code);
+}
+
+void mw_linux_command_close(void) { close_command(&shell_command); }
+void mw_linux_codex_close(void) { close_command(&codex_server); }

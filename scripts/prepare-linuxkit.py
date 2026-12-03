@@ -33,6 +33,51 @@ replace(
     "kernel/task.h", "    pid_t_ pid, tgid; // immutable",
     "    pid_t_ pid, tgid; // immutable\n    uint64_t mobile_shell_owner; // inherited by descendants",
 )
+# The host can reap a terminal's session leader before its final descendant.
+replace(
+    "kernel/group.c", "        if (list_empty(&pid_get(group->sid)->session)) {",
+    "        struct pid *session = pid_get(group->sid);\n"
+    "        if (session == NULL || list_empty(&session->session)) {",
+)
+
+# A11 iPhones run iOS 16 but lack native SHA-512 instructions. A guest binary
+# can use these instructions even when AT_HWCAP does not advertise them.
+crypto_path = "asbestos/guest-arm64/gadgets-aarch64/crypto.S"
+software_sha512 = r"""/* SHA-512 is optional on the host. Use the software helpers for guest instructions. */
+.macro sha512_software instruction, helper, three_operands=0
+.gadget \instruction
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+
+    and x9, x8, #0x1f
+    ubfx x10, x8, #8, #5
+    add x12, _cpu, #CPU_fp
+
+    save_c
+    add x0, x12, x9, lsl #4
+    add x1, x12, x10, lsl #4
+.if \three_operands
+    ubfx x11, x8, #16, #5
+    add x2, x12, x11, lsl #4
+.endif
+    bl \helper
+    restore_c
+    gret
+.endm
+
+sha512_software sha512su0, NAME(sha512su0_helper)
+sha512_software sha512su1, NAME(sha512su1_helper), 1
+sha512_software sha512h, NAME(sha512h_helper), 1
+sha512_software sha512h2, NAME(sha512h2_helper), 1
+
+"""
+crypto_source = (source / crypto_path).read_text()
+if software_sha512 not in crypto_source:
+    first = crypto_source.index("/*\n * SHA512SU0 Vd.2D, Vn.2D")
+    end = crypto_source.index("/*\n * EOR3 Vd.16B", first)
+    replace(crypto_path, crypto_source[first:end], software_sha512)
+replace(crypto_path, "AES, SHA1, SHA256, and SHA512 gadgets use native .inst instructions",
+        "AES, SHA1, and SHA256 gadgets use native .inst instructions")
 
 # Accept both fresh downloads and checkouts with the page-summary patch applied.
 mmap_path = "kernel/mmap.c"

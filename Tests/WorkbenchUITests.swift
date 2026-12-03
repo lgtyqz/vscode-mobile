@@ -1,6 +1,36 @@
 import XCTest
 
 final class WorkbenchUITests: XCTestCase {
+    func testCommandPaletteAndSearchAcceptTypingFromToolbar() throws {
+        let app = XCUIApplication()
+        app.launch()
+        let projects = app.buttons["projects"]
+        XCTAssertTrue(projects.waitForExistence(timeout: 15))
+        if !app.textFields["Project name"].exists { projects.tap() }
+        let field = app.textFields["Project name"]
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        field.tap()
+        field.typeText("Inputs-" + String(UUID().uuidString.prefix(8)))
+        app.buttons["Create Project"].tap()
+
+        let command = app.buttons["Command Palette"]
+        XCTAssertTrue(command.waitForExistence(timeout: 15))
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: command)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 30), .completed)
+        command.tap()
+        let webView = app.webViews.firstMatch
+        let palette = webView.descendants(matching: .any).matching(NSPredicate(format: "value == %@", ">")).firstMatch
+        XCTAssertTrue(palette.waitForExistence(timeout: 10))
+        app.typeText("Toggle Word Wrap")
+        XCTAssertTrue(webView.descendants(matching: .any).matching(NSPredicate(format: "value == %@", ">Toggle Word Wrap")).firstMatch.exists)
+
+        app.buttons["Search"].tap()
+        let search = webView.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "Search: Type Search Term")).firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 10))
+        app.typeText("query fixture")
+        XCTAssertEqual(search.value as? String, "query fixture")
+    }
+
     func testCreatesProjectAndOpensEditorOffline() throws {
         let app = XCUIApplication()
         app.launch()

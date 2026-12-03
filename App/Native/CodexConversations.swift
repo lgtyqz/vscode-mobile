@@ -7,6 +7,7 @@ struct CodexConversation: Codable, Equatable, Identifiable {
     var updatedAt = Date()
     var entries: [CodexEntry] = []
     var modelContext: Data?
+    var cliThreadID: String?
     var attachments: Set<String> = []
     var notes = ""
     var usage = CodexUsage()

@@ -9,6 +9,10 @@ import { IInstantiationService } from '../../platform/instantiation/common/insta
 import { INotificationService } from '../../platform/notification/common/notification.js';
 import { installMobileEditing } from './mobileEditing.js';
 import { IEditorService } from '../services/editor/common/editorService.js';
+import { ICodeEditorService } from '../../editor/browser/services/codeEditorService.js';
+import { ILanguageFeaturesService } from '../../editor/common/services/languageFeatures.js';
+import { ICommandService } from '../../platform/commands/common/commands.js';
+import { registerLocalDefinitions } from './mobileDefinitions.js';
 
 interface NativeReply<T> {
 	value?: T;
@@ -79,6 +83,29 @@ export class IPhoneFiles extends Disposable implements IFileSystemProviderWithFi
 	}
 }
 
+export class IPhoneCommittedFiles implements IFileSystemProviderWithFileReadWriteCapability {
+	readonly capabilities = FileSystemProviderCapabilities.FileReadWrite | FileSystemProviderCapabilities.Readonly;
+	readonly onDidChangeCapabilities = Event.None;
+	readonly onDidChangeFile = Event.None;
+	watch(): IDisposable { return toDisposable(() => {}); }
+	stat(uri: URI): Promise<IStat> {
+		if (uri.query === 'empty') { return Promise.resolve({ type: FileType.File, ctime: 0, mtime: 0, size: 0 }); }
+		return iphone('committedFileStat', { path: uri.path, revision: uri.query });
+	}
+	async readFile(uri: URI): Promise<Uint8Array> {
+		if (uri.query === 'empty') { return new Uint8Array(); }
+		return decodeBase64(await iphone<string>('committedFileRead', { path: uri.path, revision: uri.query })).buffer;
+	}
+	async readdir(): Promise<[string, FileType][]> { return []; }
+	async mkdir(): Promise<void> { throw this.readOnly(); }
+	async delete(): Promise<void> { throw this.readOnly(); }
+	async rename(): Promise<void> { throw this.readOnly(); }
+	async writeFile(): Promise<void> { throw this.readOnly(); }
+	private readOnly() {
+		return createFileSystemProviderError('Committed files are read-only.', FileSystemProviderErrorCode.NoPermissions);
+	}
+}
+
 interface EventFromNative extends CustomEvent {
 	detail: { path: string; type: FileChangeType }[];
 }
@@ -135,7 +162,8 @@ export function registerIPhoneSearch(instantiationService: IInstantiationService
 		return [
 			service.registerSearchResultProvider('iphone', SearchProviderType.file, provider),
 			service.registerSearchResultProvider('iphone', SearchProviderType.text, provider),
-			installMobileEditing(editor,
+			registerLocalDefinitions(accessor),
+			installMobileEditing(editor, accessor.get(ICodeEditorService), accessor.get(ILanguageFeaturesService), accessor.get(ICommandService),
 				() => iphone<string>('readEditorClipboard'),
 				async text => { await iphone('writeEditorClipboard', { text }); },
 				error => notifications.error(error instanceof Error ? error : String(error))),

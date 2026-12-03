@@ -18,7 +18,7 @@ final class AppModel: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
     @Published var failure: String?
     @Published var startupFailure: String?
     @Published var gitStatus = ""
-    @Published var gitDiff = ""
+    @Published private(set) var gitReview: WorkingTreeReview?
     @Published var gitPushOutput = ""
     @Published var gitStatusCode: Int32 = 0
     let workspace: Workspace
@@ -35,6 +35,7 @@ final class AppModel: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
     private var terminalStartup: Task<Void, Error>?
     private var switchingProject = false
     private var signInBrowser: SFSafariViewController?
+    private var codexDeviceBrowser: SFSafariViewController?
     private var signInTimeout: Task<Void, Never>?
     private var signInID: UUID?
 
@@ -67,6 +68,22 @@ final class AppModel: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
 
     func applicationBecameActive() {
         terminalActivity.renew()
+    }
+
+    func openCodexDeviceSignIn(_ code: CodexDeviceCode) {
+        let window = webView.window ?? UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
+        guard codexDeviceBrowser == nil, let root = window?.rootViewController else { return }
+        let browser = SFSafariViewController(url: code.verificationUrl)
+        browser.delegate = self
+        codexDeviceBrowser = browser
+        var presenter = root
+        while let next = presenter.presentedViewController { presenter = next }
+        presenter.present(browser, animated: true)
+    }
+
+    func closeCodexDeviceSignIn() {
+        codexDeviceBrowser?.dismiss(animated: true)
+        codexDeviceBrowser = nil
     }
 
     func signInWithChatGPT() {
@@ -106,6 +123,10 @@ final class AppModel: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
     }
 
     func safariViewControllerDidFinish(_ controller: SFSafariViewController) {
+        if codexDeviceBrowser === controller {
+            codexDeviceBrowser = nil
+            return
+        }
         guard signInBrowser === controller else { return }
         closeSignInBrowser()
         codex.cancelChatGPTSignIn()
@@ -191,6 +212,7 @@ final class AppModel: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
             await self.closeTerminal()
             self.project = name
             self.gitPushOutput = ""
+            self.gitReview = nil
             UserDefaults.standard.set(name, forKey: "project")
             self.panel = nil
             self.loadProject()
@@ -224,25 +246,35 @@ final class AppModel: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
         Task {
             guard ready else { return }
             do {
-                _ = try await webView.callAsyncJavaScript("return await mobileCommand(action, file);",
+                _ = try await webView.callAsyncJavaScript("await mobileCommand(action, file); return true;",
                          arguments: ["action": command, "file": filePath as Any? ?? NSNull()], contentWorld: .page)
+                if command == "search" || command == "workbench.action.showCommands" {
+                    // The workbench has finished laying out the input. Focus it directly from WebKit's user script.
+                    // Return a value for the async Swift bridge, including when the field is no longer visible.
+                    _ = try await webView.evaluateJavaScript("mobileFocusInput(\(command == "search")); true;", contentWorld: .page)
+                }
             } catch { failure = error.localizedDescription }
         }
     }
 
     func refreshGit() async {
+        let activeProject = project
         do {
+            let review = try await workspace.workingTreeReview()
             let result = try await workspace.git(["status", "--short"])
+            guard project == activeProject else { return }
+            gitReview = review
             gitStatusCode = result.status
             gitStatus = result.output
         } catch {
+            guard project == activeProject else { return }
+            gitReview = nil
             gitStatusCode = 1
             gitStatus = error.localizedDescription
         }
     }
 
     func git(_ args: [String]) async {
-        gitDiff = ""
         await perform {
             if args.first == "push" {
                 self.gitPushOutput = ""
@@ -260,10 +292,20 @@ final class AppModel: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
         await publishChanges()
     }
 
-    func showDiff(_ path: String, staged: Bool) async {
+    func showDiff(_ change: WorkingTreeReview.Change? = nil) async {
+        guard ready, let review = gitReview, let project else { return }
+        let changes = (change.map { [$0] } ?? review.changes).filter(\.canCompare)
+        guard !changes.isEmpty else { return }
+        let files: [[String: String]] = changes.map { change in
+            var entry = ["label": "/\(project)/\(change.path)"]
+            if let original = change.original { entry["original"] = "/\(project)/\(original)" }
+            if let modified = change.modified { entry["modified"] = "/\(project)/\(modified)" }
+            return entry
+        }
+        panel = nil
         do {
-            let result = try await workspace.git(["diff"] + (staged ? ["--staged"] : []) + ["--", path])
-            gitDiff = result.output.isEmpty ? "No diff. Untracked files can be opened in the editor." : result.output
+            _ = try await webView.callAsyncJavaScript("return await mobileReview(revision, files, all);",
+                arguments: ["revision": review.revision as Any? ?? NSNull(), "files": files, "all": change == nil], contentWorld: .page)
         } catch { failure = error.localizedDescription }
     }
 
@@ -336,6 +378,12 @@ final class AppModel: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
                 regex: args["regex"] as? Bool ?? false, caseSensitive: args["caseSensitive"] as? Bool ?? false,
                 wordMatch: args["wordMatch"] as? Bool ?? false,
                 limit: min(args["limit"] as? Int ?? 500, 5000), nativePaths: true)
+        case "committedFileStat", "committedFileRead":
+            let path = try await workspace.path(try arg(args, "path"))
+            let metadataOnly = action == "committedFileStat"
+            let file = try await workspace.committedFile(path, revision: try arg(args, "revision"), metadataOnly: metadataOnly)
+            if metadataOnly { return ["type": 1, "ctime": 0, "mtime": 0, "size": file.size] }
+            return file.data.base64EncodedString()
         default: break
         }
         let path = try await workspace.path(try arg(args, "path"))

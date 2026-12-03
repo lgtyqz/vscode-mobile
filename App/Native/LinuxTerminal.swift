@@ -6,7 +6,11 @@ actor LinuxTerminal {
     #if arch(arm64)
     private var rootData: URL?
     private var commandID: UUID?
+    private var codexID: UUID?
     private let socketPrefix = FileManager.default.temporaryDirectory.appendingPathComponent("mw-linux").path
+    private var codexResources: URL? {
+        Bundle.main.resourceURL?.appendingPathComponent("CodexCLI", isDirectory: true)
+    }
     #endif
 
     private init() {}
@@ -17,7 +21,10 @@ actor LinuxTerminal {
         guard session == nil else { throw WorkspaceError("The previous Linux terminal is still closing.") }
         let root = try prepareRoot()
         try Task.checkCancellation()
-        let result = mw_linux_start(root.path, project.path, socketPrefix, columns, rows)
+        let resources = codexResources.flatMap { directory in
+            FileManager.default.isReadableFile(atPath: directory.appendingPathComponent("codex").path) ? directory.path : nil
+        }
+        let result = mw_linux_start(root.path, project.path, socketPrefix, resources, columns, rows)
         guard result == 0 else {
             throw WorkspaceError("Could not start the Alpine shell (Linux error \(-result)).")
         }
@@ -83,7 +90,7 @@ actor LinuxTerminal {
         }
         let id = UUID()
         commandID = id
-        defer { if commandID == id { cancelCommand() } }
+        defer { if commandID == id { closeCommand() } }
         let outputLimit = 22_000
         var output = Data()
         var truncated = false
@@ -97,7 +104,9 @@ actor LinuxTerminal {
             guard count >= 0 else {
                 throw WorkspaceError("Could not read Alpine command output (Linux error \(-count)).")
             }
-            if count > 0 { output.append(buffer.prefix(Int(count))) }
+            if count > 0 {
+                output.append(buffer.prefix(Int(count)))
+            }
             if output.count > outputLimit {
                 output.removeFirst(output.count - outputLimit)
                 truncated = true
@@ -115,13 +124,97 @@ actor LinuxTerminal {
         #endif
     }
 
+    func withCodexServer<T: Sendable>(in project: URL, apiKey: Bool = false,
+                                      operation: @Sendable (UUID) async throws -> T) async throws -> T {
+        #if arch(arm64)
+        try Task.checkCancellation()
+        guard codexID == nil else { throw WorkspaceError("Another Codex App Server connection is still running.") }
+        guard let resources = codexResources else {
+            throw WorkspaceError("Could not locate the installed app’s resources.")
+        }
+        let binary = resources.appendingPathComponent("codex").path
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: binary, isDirectory: &isDirectory), !isDirectory.boolValue else {
+            throw WorkspaceError("CodexCLI/codex is missing from the installed app bundle. Rebuild and redeploy Mobile Workspace.")
+        }
+        guard FileManager.default.isReadableFile(atPath: binary) else {
+            throw WorkspaceError("CodexCLI/codex is in the installed app bundle, but Mobile Workspace cannot read it.")
+        }
+        let root = try prepareRoot()
+        try Task.checkCancellation()
+        let started = mw_linux_codex_start(root.path, project.path, socketPrefix, resources.path, apiKey ? 1 : 0)
+        guard started == 0 else {
+            throw WorkspaceError("Could not start Codex App Server (Linux error \(-started)).")
+        }
+        let id = UUID()
+        codexID = id
+        defer { if codexID == id { closeCodex() } }
+        return try await operation(id)
+        #else
+        throw WorkspaceError("Codex App Server requires an ARM64 iPhone or simulator.")
+        #endif
+    }
+
+    func writeCodex(_ data: Data, to id: UUID) async throws {
+        #if arch(arm64)
+        var offset = 0
+        let deadline = ContinuousClock.now + .seconds(3)
+        while offset < data.count {
+            try Task.checkCancellation()
+            guard codexID == id else { throw CancellationError() }
+            let written = data.withUnsafeBytes { bytes in
+                let buffer = bytes.bindMemory(to: UInt8.self)
+                return mw_linux_codex_write(buffer.baseAddress?.advanced(by: offset), buffer.count - offset)
+            }
+            guard written >= 0 else { throw WorkspaceError("Codex App Server closed its input.") }
+            if written == 0 {
+                guard ContinuousClock.now < deadline else { throw WorkspaceError("Codex App Server did not accept input.") }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            offset += Int(written)
+        }
+        #else
+        throw WorkspaceError("Codex App Server requires an ARM64 iPhone or simulator.")
+        #endif
+    }
+
+    func readCodex(_ id: UUID) throws -> (Data, Int32?) {
+        #if arch(arm64)
+        try Task.checkCancellation()
+        guard codexID == id else { throw CancellationError() }
+        var bytes = Data(count: 32 * 1024)
+        var status: Int32 = -1
+        let count = bytes.withUnsafeMutableBytes { buffer in
+            mw_linux_codex_read(buffer.bindMemory(to: UInt8.self).baseAddress, buffer.count, &status)
+        }
+        guard count >= 0 else { throw WorkspaceError("Could not read Codex App Server output (Linux error \(-count)).") }
+        bytes.count = Int(count)
+        return (bytes, status >= 0 ? status : nil)
+        #else
+        throw WorkspaceError("Codex App Server requires an ARM64 iPhone or simulator.")
+        #endif
+    }
+
     func cancelCommand() {
         #if arch(arm64)
+        closeCommand()
+        closeCodex()
+        #endif
+    }
+
+    #if arch(arm64)
+    private func closeCommand() {
         guard commandID != nil else { return }
         mw_linux_command_close()
         commandID = nil
-        #endif
     }
+
+    private func closeCodex() {
+        guard codexID != nil else { return }
+        mw_linux_codex_close()
+        codexID = nil
+    }
+    #endif
 
     private func requireSession(_ id: UUID) throws {
         guard session == id else { throw WorkspaceError("The Linux terminal session has ended.", "missing") }

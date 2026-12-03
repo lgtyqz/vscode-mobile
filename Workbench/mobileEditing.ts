@@ -2,13 +2,20 @@ import { addDisposableListener } from '../../base/browser/dom.js';
 import { DisposableStore } from '../../base/common/lifecycle.js';
 import { clientPointFromPage } from '../../editor/browser/controller/touchCoordinates.js';
 import { getCodeEditor, ICodeEditor } from '../../editor/browser/editorBrowser.js';
+import { ICodeEditorService } from '../../editor/browser/services/codeEditorService.js';
+import { EditorOption } from '../../editor/common/config/editorOptions.js';
 import { Position } from '../../editor/common/core/position.js';
 import { Selection } from '../../editor/common/core/selection.js';
 import { Handler } from '../../editor/common/editorCommon.js';
+import { ILanguageFeaturesService } from '../../editor/common/services/languageFeatures.js';
+import { ICommandService } from '../../platform/commands/common/commands.js';
 import { IEditorService } from '../services/editor/common/editorService.js';
 
 export function installMobileEditing(
 	editors: IEditorService,
+	codeEditors: ICodeEditorService,
+	languages: ILanguageFeaturesService,
+	commands: ICommandService,
 	readClipboard: () => Promise<string>,
 	writeClipboard: (text: string) => Promise<void>,
 	reportError: (error: unknown) => void
@@ -48,9 +55,13 @@ export function installMobileEditing(
 	}
 
 	function render() {
-		const selection = editor?.getSelection();
-		if (!selection) { return; }
+		if (!editor) { return; }
+		const selection = editor.getSelection();
+		const model = editor.getModel();
+		if (!selection || !model) { return; }
 		copy.disabled = selection.isEmpty();
+		paste.hidden = undo.hidden = editor.getOption(EditorOption.readOnly);
+		definition.hidden = !languages.definitionProvider.has(model);
 		const start = positionOf(selection.getStartPosition());
 		const end = positionOf(selection.getEndPosition());
 		for (const [handle, point] of [[startHandle, start], [endHandle, end]] as const) {
@@ -88,7 +99,7 @@ export function installMobileEditing(
 			hide();
 		}
 	});
-	button('Paste', async current => {
+	const paste = button('Paste', async current => {
 		const model = current.getModel();
 		const selection = current.getSelection();
 		const text = await readClipboard();
@@ -98,7 +109,7 @@ export function installMobileEditing(
 			hide();
 		}
 	});
-	button('Undo', current => {
+	const undo = button('Undo', current => {
 		current.trigger('mobile', 'undo', null);
 		hide();
 	});
@@ -106,6 +117,14 @@ export function installMobileEditing(
 		const range = current.getModel()?.getFullModelRange();
 		if (range) { current.setSelection(range); }
 	});
+	const definition = button('Definition', async current => {
+		const selection = current.getSelection();
+		if (selection && !selection.isEmpty()) { current.setPosition(selection.getStartPosition()); }
+		hide();
+		current.focus();
+		await commands.executeCommand('editor.action.revealDefinition');
+	});
+	definition.setAttribute('aria-label', 'Go to Definition');
 
 	function pointerPoint(event: PointerEvent) {
 		return event.pointerType === 'touch' ? clientPointFromPage(event, document) : { x: event.clientX, y: event.clientY };
@@ -154,8 +173,12 @@ export function installMobileEditing(
 		if (event.target instanceof Node && !controls.contains(event.target)) { hide(); }
 	}, true));
 	disposables.add(addDisposableListener(document, 'iphone-editor-touch-menu', event => {
-		const current = getCodeEditor(editors.activeTextEditorControl);
-		if (!current || !(event.target instanceof Node) || !current.getDomNode()?.contains(event.target)) { return; }
+		const target = event.target;
+		if (!(target instanceof Node)) { return; }
+		const active = getCodeEditor(editors.activeTextEditorControl);
+		const current = active?.getDomNode()?.contains(target) ? active :
+			codeEditors.listCodeEditors().find(candidate => candidate.getDomNode()?.contains(target));
+		if (!current) { return; }
 		hide();
 		editor = current;
 		controls.hidden = false;

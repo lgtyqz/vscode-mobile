@@ -106,6 +106,21 @@ struct CommandResult: Sendable {
     let status: Int32
 }
 
+struct WorkingTreeReview: Sendable {
+    struct Change: Identifiable, Sendable {
+        let status: String
+        let original: String?
+        let modified: String?
+        let canCompare: Bool
+
+        var path: String { modified ?? original ?? "" }
+        var id: String { status + path }
+    }
+
+    let revision: String?
+    let changes: [Change]
+}
+
 actor Workspace {
     private let fm = FileManager.default
     let projects: URL
@@ -492,15 +507,65 @@ actor Workspace {
         return CommandResult(output: output, status: 0)
     }
 
-    func git(_ args: [String], from base: String = "") throws -> CommandResult {
-        let root = try root()
-        var args = args
-        guard let cmd = args.first, cmd != "clone", !args.contains(where: { $0.utf8.contains(0) }) else {
-            throw WorkspaceError("Clone repositories from Projects.")
+    func workingTreeReview() throws -> WorkingTreeReview {
+        let result = try git(["review"])
+        guard result.status == 0 else { throw WorkspaceError(result.output) }
+        let lines = result.output.split(separator: "\n")
+        guard let revision = lines.first else { throw WorkspaceError("Could not read the current Git revision.") }
+
+        func path(_ hex: Substring) -> String? {
+            guard !hex.isEmpty else { return nil }
+            let bytes = Array(hex.utf8)
+            guard bytes.count.isMultiple(of: 2) else { return nil }
+            var decoded = Data()
+            for index in stride(from: 0, to: bytes.count, by: 2) {
+                guard let byte = UInt8(String(decoding: bytes[index...index + 1], as: UTF8.self), radix: 16) else { return nil }
+                decoded.append(byte)
+            }
+            guard let name = String(data: decoded, encoding: .utf8), (try? relative(name)) == name else { return nil }
+            return name
         }
+
+        let changes = lines.dropFirst().compactMap { line -> WorkingTreeReview.Change? in
+            let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
+            guard fields.count == 4 else { return nil }
+            let original = path(fields[2])
+            let modified = path(fields[3])
+            guard fields[2].isEmpty == (original == nil), fields[3].isEmpty == (modified == nil),
+                  original != nil || modified != nil else { return nil }
+            return WorkingTreeReview.Change(status: String(fields[0]), original: original, modified: modified, canCompare: fields[1] == "1")
+        }.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        return WorkingTreeReview(revision: revision == "-" ? nil : String(revision), changes: changes)
+    }
+
+    func committedFile(_ path: String, revision: String, metadataOnly: Bool = false) throws -> (size: Int, data: Data) {
+        guard revision.utf8.count == 40, revision.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              try relative(path) == path else { throw WorkspaceError("Invalid Git revision or path.", "denied") }
+        let root = try gitRoot()
+        var size = 0
+        var bytes: UnsafeMutablePointer<CChar>?
+        let result = withUnsafeMutablePointer(to: &bytes) {
+            workspace_git_blob(root.path, revision, path, maxFileBytes, &size, metadataOnly ? nil : $0)
+        }
+        defer { workspace_git_free(bytes) }
+        guard result == 0 else { throw WorkspaceError("Could not read \(path) from the commit.", "missing") }
+        return (size, bytes.map { Data(bytes: $0, count: size) } ?? Data())
+    }
+
+    private func gitRoot() throws -> URL {
+        let root = try root()
         let metadata = root.appendingPathComponent(".git")
         if isLink(metadata) || (fm.fileExists(atPath: metadata.path) && (try? stamp(metadata).kind) != 2) {
             throw WorkspaceError("This Git metadata is outside the project.", "denied")
+        }
+        return root
+    }
+
+    func git(_ args: [String], from base: String = "") throws -> CommandResult {
+        let root = try gitRoot()
+        var args = args
+        guard let cmd = args.first, cmd != "clone", !args.contains(where: { $0.utf8.contains(0) }) else {
+            throw WorkspaceError("Clone repositories from Projects.")
         }
         if cmd == "remote", (args.count == 4 && ["add", "set-url"].contains(args[1])) ||
             (args.count == 5 && Array(args[1...3]) == ["set-url", "--push", "origin"]) {

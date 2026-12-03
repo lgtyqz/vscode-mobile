@@ -25,25 +25,44 @@ async function verify() {
         const page = await browser.newPage({ ...devices['iPhone 13'] });
         const cdp = await page.context().newCDPSession(page);
         const original = Array.from({ length: 60 }, (_, i) => 'Line ' + (i + 1) + ' here').join('\n');
+        const workingFiles = {
+            '/Demo/caller.ts': "import { greet } from './target';\nconst current = greet();\n",
+            '/Demo/target.ts': "export function greet() { return 'working target'; }\n",
+            '/Demo/added.ts': 'export const added = true;\n'
+        };
+        const committedFiles = {
+            '/Demo/caller.ts': "import { greet } from './target';\nconst previous = greet();\n",
+            '/Demo/target.ts': "export function greet() { return 'committed target'; }\n",
+            '/Demo/deleted.ts': 'export const removed = true;\n'
+        };
         let file = original;
         let clipboard = '';
         let ready = false;
+        let searchQuery;
         let terminalID;
         let terminalInput = '';
         let terminalOutput = '';
         let terminalSize;
         let terminalExit;
-        await page.exposeFunction('workspaceFixture', ({ action, path, data, text, id, columns, rows }) => {
+        await page.exposeFunction('workspaceFixture', ({ action, path, data, text, id, columns, rows, query }) => {
             switch (action) {
             case 'ready': ready = true; return { value: null };
-            case 'stat': return { value: { type: path?.endsWith('example.txt') ? 1 : 2, ctime: 1, mtime: 1, size: file.length } };
+            case 'stat': return { value: { type: path?.endsWith('example.txt') || path in workingFiles ? 1 : 2, ctime: 1, mtime: 1, size: (workingFiles[path] ?? file).length } };
             case 'readdir': return { value: [['example.txt', 1]] };
-            case 'read': return { value: { data: Buffer.from(file).toString('base64'), version: file.length.toString() } };
+            case 'read': {
+                const text = workingFiles[path] ?? (path?.endsWith('example.txt') ? file : undefined);
+                return text === undefined ? { error: 'Missing file', code: 'missing' } :
+                    { value: { data: Buffer.from(text).toString('base64'), version: text.length.toString() } };
+            }
+            case 'committedFileStat': return path in committedFiles ?
+                { value: { type: 1, ctime: 0, mtime: 0, size: committedFiles[path].length } } : { error: 'Missing file', code: 'missing' };
+            case 'committedFileRead': return path in committedFiles ?
+                { value: Buffer.from(committedFiles[path]).toString('base64') } : { error: 'Missing file', code: 'missing' };
             case 'write': file = Buffer.from(data, 'base64').toString(); return { value: file.length.toString() };
             case 'writeEditorClipboard': clipboard = text; return { value: null };
             case 'readEditorClipboard': return { value: clipboard };
-            case 'fileSearch':
-            case 'textSearch': return { value: [] };
+            case 'fileSearch': return { value: [] };
+            case 'textSearch': searchQuery = query; return { value: [] };
             case 'terminalStart':
                 terminalID = id;
                 terminalSize = [columns, rows];
@@ -97,6 +116,38 @@ async function verify() {
         const save = () => page.evaluate(() => window.mobileCommand('workbench.action.files.save'));
         const menu = page.getByRole('group', { name: 'Text editing' });
         const input = page.locator('.part.editor textarea.inputarea');
+
+        const checkField = async (action, selector, search) => {
+            const field = page.locator(selector);
+            await page.evaluate(action => window.mobileCommand(action), action);
+            await field.waitFor({ state: 'visible' });
+            await page.evaluate(search => window.mobileFocusInput(search), search);
+            const state = await field.evaluate(element => ({
+                active: document.activeElement === element,
+                fontSize: parseFloat(getComputedStyle(element).fontSize),
+                offset: visualViewport.pageLeft,
+                scale: visualViewport.scale
+            }));
+            assert(state.active, `${action} should focus its own input.`);
+            assert(state.fontSize >= 16, `${action} should use a keyboard-safe input size.`);
+            assert.equal(state.offset, 0);
+            assert.equal(state.scale, 1);
+            return field;
+        };
+        const palette = await checkField('workbench.action.showCommands', '.quick-input-widget .monaco-inputbox input', false);
+        await page.keyboard.type('Toggle Word Wrap');
+        assert.equal(await palette.inputValue(), '>Toggle Word Wrap');
+        await page.keyboard.press('Escape');
+        await palette.waitFor({ state: 'hidden' });
+        const search = await checkField('search', '.search-view .search-container textarea', true);
+        await page.keyboard.type('Line 27 here');
+        await page.keyboard.press('Enter');
+        assert.equal(await search.inputValue(), 'Line 27 here');
+        for (let i = 0; i < 40 && searchQuery !== 'Line 27 here'; i++) { await hold(50); }
+        assert.equal(searchQuery, 'Line 27 here');
+        await page.evaluate(() => window.mobileCommand('search'));
+        await search.waitFor({ state: 'hidden' });
+        console.log('Code - OSS Search and Command Palette accepted typing without changing the viewport scale or horizontal offset.');
 
         // Reproduce a keyboard-pan coordinate mismatch and an unusable WebKit
         // caret result. The DOM stays in place so the expected positions are known.
@@ -250,6 +301,95 @@ async function verify() {
         terminalExit = 0;
         await poll(() => terminalID === undefined);
         console.log('Code - OSS terminal kept keyboard focus through scrollback, key taps, and cursor drags, then resized and closed on shell exit.');
+
+        // Reset the synthetic keyboard pan and let the review open at the normal portrait size.
+        ready = false;
+        await page.setViewportSize(viewport);
+        await page.reload();
+        await poll(() => ready, () => 'The workbench did not reload for the review checks.');
+        await page.evaluate(() => {
+            window.reviewTouches = [];
+            for (const type of ['touchstart', 'touchend', 'touchcancel', 'iphone-editor-touch-menu']) {
+                document.addEventListener(type, event => window.reviewTouches.push([type, event.timeStamp, event.target.className]), true);
+            }
+        });
+        const review = all => page.evaluate(all => window.mobileReview('0'.repeat(40), [
+            { label: '/Demo/caller.ts', original: '/Demo/caller.ts', modified: '/Demo/caller.ts' },
+            ...(all ? [{ label: '/Demo/added.ts', modified: '/Demo/added.ts' }, { label: '/Demo/deleted.ts', original: '/Demo/deleted.ts' }] : [])
+        ], all), all);
+        const editorLine = text => page.locator('.part.editor .view-line').filter({ hasText: text }).first();
+        const symbol = async text => {
+            const point = await page.waitForFunction(text => {
+                for (const element of document.querySelectorAll('.part.editor .view-line')) {
+                    if (!element.textContent.replaceAll('\u00a0', ' ').includes(text)) { continue; }
+                    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+                    for (let node; (node = walker.nextNode());) {
+                        const offset = node.textContent.indexOf('greet');
+                        if (offset < 0) { continue; }
+                        const range = new Range();
+                        range.setStart(node, offset);
+                        range.setEnd(node, offset + 'greet'.length);
+                        const box = range.getBoundingClientRect();
+                        const x = box.x + box.width / 2;
+                        const y = box.y + box.height / 2;
+                        if (element.contains(document.elementFromPoint(x, y))) { return { x, y }; }
+                    }
+                }
+            }, text, { timeout: 8000 });
+            try {
+                return await point.jsonValue();
+            } finally {
+                await point.dispose();
+            }
+        };
+        const jump = async text => {
+            const point = await symbol(text);
+            await touch('touchStart', point);
+            await hold();
+            await touch('touchEnd');
+            try {
+                await menu.getByRole('button', { name: 'Go to Definition' }).tap({ timeout: 8000 });
+            } catch (error) {
+                console.error(await page.evaluate(({ x, y }) => ({
+                    controls: document.querySelector('.mobile-editor-controls')?.outerHTML,
+                    editorLanguages: [...document.querySelectorAll('.part.editor [data-mode-id]')].map(node => node.dataset.modeId),
+                    target: document.elementFromPoint(x, y)?.outerHTML.slice(0, 450),
+                    touches: window.reviewTouches,
+                    notification: document.querySelector('.notifications-toasts')?.textContent
+                }), point));
+                throw error;
+            }
+        };
+        const back = () => page.evaluate(() => window.mobileCommand('workbench.action.navigateBack'));
+        await page.evaluate(() => window.mobileCommand('open', '/Demo/caller.ts'));
+        await jump('const current');
+        await editorLine('working target').waitFor({ state: 'visible' });
+        await back();
+        await editorLine('const current').waitFor({ state: 'visible' });
+        await review(false);
+        await editorLine('const previous').waitFor({ state: 'visible' });
+        const call = await symbol('const current');
+        await page.keyboard.down('Meta');
+        await page.mouse.click(call.x, call.y);
+        await page.keyboard.up('Meta');
+        await editorLine('working target').waitFor({ state: 'visible' });
+        await page.keyboard.press('Control+Minus');
+        await editorLine('const previous').waitFor({ state: 'visible' });
+        await review(true);
+        const multiDiff = page.locator('.multiDiffEditor');
+        await multiDiff.getByText('added.ts', { exact: true }).waitFor({ state: 'visible' });
+        await multiDiff.getByText('deleted.ts', { exact: true }).waitFor({ state: 'visible' });
+        await jump('const current');
+        await editorLine('working target').waitFor({ state: 'visible' });
+        await back();
+        await multiDiff.waitFor({ state: 'visible' });
+        await page.setViewportSize({ width: 1100, height: viewport.height });
+        await review(false);
+        await jump('const previous');
+        await editorLine('committed target').waitFor({ state: 'visible' });
+        await back();
+        await editorLine('const previous').waitFor({ state: 'visible' });
+        console.log('Code - OSS opened per-file and full working tree reviews and returned from definitions to the originating editor.');
     } finally {
         await browser.close();
     }
